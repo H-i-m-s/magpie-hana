@@ -224,13 +224,14 @@
   window.addEventListener("message", function (e) {
     var d = e.data;
     if (!d || d.type !== "magpie-hana:choice") return;
-    fetch(ABS + "/theme", {
+    // 凭据：宿主对 App 路由要求 X-Hana-App-Surface-Session（与 readStatus 同一套阶梯）。
+    // 早先这里只带 credentials、不带票据，POST 被 403 挡下且静默失败 —— 主题只在本页
+    // 变了，5 秒后代理轮询把旧选择推回来，看着就是「有时会跳回自动」。
+    readJson("/theme", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
       body: JSON.stringify({ theme: d.theme })
     })
-      .then(function (r) { return r.json().catch(function () { return {}; }); })
       .then(function (j) {
         try { frame.contentWindow.postMessage({ type: "magpie-hana:choice-result", ok: true, data: j }, "*"); } catch (_) {}
       })

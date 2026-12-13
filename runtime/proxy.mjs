@@ -327,7 +327,7 @@ const THEME_CLIENT = `<script id="hana-theme-client">
   var hanaShell = false;
   window.addEventListener("message", function (e) {
     var d = e.data;
-    if (d && d.type === "magpie-hana:shell") hanaShell = true;
+    if (d && d.type === "magpie-hana:shell") { hanaShell = true; window.__hanaShell = true; }
   });
 
   // ── 变量表 ───────────────────────────────────────────────────────────
@@ -590,10 +590,16 @@ const THEME_CLIENT = `<script id="hana-theme-client">
         // 没这一段的话，已打开的页面会一直用挂载当刻的旧选择。
         var choiceChanged = false;
         if (typeof j.choice === "string" && j.choice && j.choice !== window.__hanaThemeChoice) {
-          window.__hanaThemeChoice = j.choice;
-          appliedKey = "";
-          followNow = true;
-          choiceChanged = true;
+          // 刚在页面里点过选择、还没同步到代理时（壳子代转要一个来回），
+          // 别把代理手里的旧值推回来 —— 否则就是「刚切完又跳回自动」。
+          // 8 秒后还不一致就当没写成，接受代理的值。
+          var at = Number(window.__hanaChoiceAt || 0);
+          if (Date.now() - at >= 8000) {
+            window.__hanaThemeChoice = j.choice;
+            appliedKey = "";
+            followNow = true;
+            choiceChanged = true;
+          }
         }
         // 只跟 hostName 比。不能把 P.theme 也当“当前值”：P.theme 是挂载当刻
         // 的 URL 快照，拿它比会让首次轮询就把 hostName 定死，之后 A→B→A
@@ -868,7 +874,10 @@ const SELECT_CLIENT = `<script id="hana-select-client">
   }
   function postChoice(id) {
     // 卡片壳模式：交给壳子代转（壳子 POST App 路由，且能带同源凭据）。
-    if (hanaShell) {
+    // 注意：壳子标记是 THEME_CLIENT 那个 IIFE 里的变量，本脚本拿不到，
+    // 只能读它挂在 window 上的那份 —— 直接写 hanaShell 会 ReferenceError，
+    // pick() 当场抛错，面板不关、主题也不变（实测就是这个现象）。
+    if (window.__hanaShell) {
       try {
         window.parent.postMessage({ type: "magpie-hana:choice", theme: id }, "*");
         report("theme-choice-post", { via: "card-shell", theme: id });
@@ -906,6 +915,8 @@ const SELECT_CLIENT = `<script id="hana-select-client">
     } catch (e) {}
   }
   function applyChoice(id) {
+    // 记下本页刚改的时间：代理那边还没收到时，轮询别把旧选择推回来。
+    try { window.__hanaChoiceAt = Date.now(); } catch (e) {}
     postChoice(id);
     try {
       if (typeof window.__hanaThemeApply === "function") window.__hanaThemeApply(id);
@@ -1160,6 +1171,35 @@ function themeBlock() {
 //
 // 为什么用 grid：flex-wrap 下 #nav 是 flex:0 0 100%，改 order 会把它自己占满一行、
 // .actions 被挤到第三行；grid 的模板区能把两者确定性地锁在同一行。
+//
+// 两条宽度（2026-12-13 补）：grid item 默认 stretch，第 1 列的 minmax(0,1fr) 会把
+// .brand 与 #nav 都拉到整列宽。两处后果：
+//   ① #nav 撑满 777px 而 tab 只排到 396px，右边空出 380px；
+//   ② fitTop() 判「放得下」用的还是同一行几何（brand 右缘 + 8 ≤ nav 左缘），
+//      两行之后 brand 右缘跑到整列尽头，条件恒不成立，header 一路降级到
+//      packed，把每个 tab 压成 3px 内边距、11.5px 字，左边挤成一团。
+// 让两者各收回到内容宽度后：nav 居中、按钮恢复常态，fits() 也确实通过，
+// 降级链不再启动（实测 header 的 class 从 packed 回到只有 top）。
+//
+// 但居中不是想要的（2026-12-13 晚）：居中之后标签群两侧各留一段空白（1150px
+// 的行里左右各 ~100px），看上去仍然是没把地方用上。所以 #nav 现在撑满第一列、
+// 内部 space-between：首条贴左内边距、末条贴到 ↻ 左边，条与条之间的间隔由
+// 剩余空间平分（实测 900px 时 ~24px，820 时 15，761 时 8）。content 宽超过容器
+// 时 space-between 自动收成 0 间距，再由 overflow-x 接住。
+// 代价：fits() 看 brand 右缘 ≤ nav 左缘，这条永远不成立，header 总会带上 spare
+// （= 隐藏 ↻ 左侧的搜索图标）。但按钮尺寸已被下面那条固定住，降级链只能改
+// padding 与字号，改不到外观；spare 恰好和原来那张截图一致，右端只剩 ↻ ⚙。
+//
+// 所有宽度都在顶部（2026-12-13 夜）：magpie 在 ≤760px 有一段媒体查询，把标签栏
+// 整个挪到窗口底部做手机 tab bar（position:fixed、整条横跨、最多 5 项 + 「更多」），
+// 页面底部还额外留 50px。卡片只是收窄一点，栏就跳到下面、形态也换了，读的人先
+// 看到的是栏消失。这里把那段整体中和，头部始终是上面这两行：
+//   · nav 的 fixed、底部 padding、上边框、毛玻璃底 → 留在头部，保持原外观
+//   · 按钮的竖排（图标在上）、flex:1 1 0 均分、拜 50px 高 → 横排、24px 高
+//   · body 的 padding-bottom（为底部条预留） → 0
+// 折叠保留：magpie 在 ≤760 时会把第 5 项之后收进「更多」（phonetabs.js），
+// 那是它自己的判断，本层不拦 —— 真放不下才折，折后仍在头部、仍靠 space-between
+// 铺满（项少时间隔自然拉开，不会回到“两侧各空一段”的居中）。
 const ADAPT_CSS = `html:root header.top{
   display: grid !important;
   grid-template-columns: minmax(0, 1fr) auto !important;
@@ -1175,6 +1215,8 @@ html:root header.top .brand{
   display: flex !important;
   align-items: center !important;
   justify-content: flex-start !important;
+  justify-self: start !important;
+  width: max-content !important;
   min-height: var(--hana-head-safe, 48px) !important;
   height: auto !important;
 }
@@ -1183,15 +1225,81 @@ html:root header.top .brand > span:not(.logo){
 }
 html:root header.top #nav{
   grid-area: nav !important;
+  justify-self: stretch !important;
+  width: auto !important;
+  justify-content: space-between !important;
   position: relative !important;
   left: auto !important;
   top: auto !important;
   transform: none !important;
   margin: 0 !important;
   min-width: 0 !important;
+  height: auto !important;
+  padding: 0 !important;
+  border-top: 0 !important;
+  background: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
   overflow-x: auto !important;
   overflow-y: hidden !important;
   scrollbar-width: none !important;
+}
+html:root header.top #nav > button{
+  flex: none !important;
+  height: 24px !important;
+  padding: 0 12px !important;
+  border-radius: 6px !important;
+  font-size: 12.5px !important;
+  flex-direction: row !important;
+}
+html:root header.top #nav .nav-ic{
+  display: none !important;
+}
+/* 折叠态（magpie 把第 5 项之后收进「更多」的那一档）：用回它自己那套竖排按钮
+   —— 图标在上、文字在下，正是收窄后该有的样子；栏仍在头部，只是按钮形变了。
+   折叠本身不采用：magpie 是硬编码「超过 5 个就折叠」（phonetabs.js），
+   700px 的顶栏明明能排下 10 项且每条还有 7px 间隔，却被早早折成 5 项。
+   所以把 tb-over 放出来、把「更多」藏起来：全部项都排上，按钮收到 6px 内边距，
+   真放不下时（实测 620px 以下）由 overflow-x 横滚接住。 */
+@media (max-width: 760px), (pointer: coarse) and (max-width: 1024px) and (max-height: 500px){
+  html:root header.top #nav .nav-ic{
+    display: block !important;
+    flex: none !important;
+    width: 20px !important;
+    height: 20px !important;
+  }
+  html:root header.top #nav > button{
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    height: 46px !important;
+    padding: 0 6px !important;
+    gap: 3px !important;
+    font-size: 11.5px !important;
+  }
+  html:root header.top #nav > .tb-over{
+    display: inline-flex !important;
+  }
+  html:root header.top #nav > .nav-more{
+    display: none !important;
+  }
+  /* 二级 tab（设置页的 常规/额度/…/关于，资源库的十几个）也被 magpie 用同一个
+     “超过 5 就折”的硬规则收成一只下拉（phonetabs.js subMenus → .sub-as-menu）。
+     收窄后右侧大片空着、菜单却只剩一个标题，同样不采用：条留着，一行排完，
+     真塞不下时按它自己原有的换行/横滚处理。 */
+  html:root body.web #setTabs.sub-as-menu,
+  html:root body.web #view-library .lib-tabs.sub-as-menu{
+    display: flex !important;
+  }
+  html:root body.web .sub-menu{
+    display: none !important;
+  }
+  /* 设置页的条原本靠 margin-left:-7px 抵消按钮 7px 内边距，让字对齐标题；
+     但在放开折叠后，选中的胶囊背景从 11px 起、卡片从 16px 起，看着是错的。
+     这里把 margin 改到 -2，胶囊左缘正好落在 16（实测与卡片左缘重合）。 */
+  html:root #setTabs{
+    margin-left: -2px !important;
+  }
 }
 html:root header.top #nav::-webkit-scrollbar{
   display: none !important;
@@ -1201,6 +1309,69 @@ html:root header.top .actions{
   margin-left: 0 !important;
   flex: none !important;
   align-self: center !important;
+}
+html:root body.web:not(.panel){
+  padding-bottom: 0 !important;
+}
+/* 顶栏真放不下时自己算：尾部几项收进「更多」，见 NAV_FIT_CLIENT。 */
+html:root header.top #nav > button[data-hana-over]{
+  display: none !important;
+}
+html:root header.top #nav > .hana-more{
+  flex: none !important;
+  display: none;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  height: 46px !important;
+  padding: 0 6px !important;
+  gap: 3px !important;
+  font-size: 11.5px !important;
+  color: var(--ctl-fg, var(--muted));
+}
+html:root header.top #nav > .hana-more > svg{
+  width: 20px;
+  height: 20px;
+}
+.hana-more-menu{
+  position: fixed;
+  z-index: 90;
+  display: none;
+  min-width: 172px;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--card, #2a2f36);
+  border: 1px solid var(--line, rgba(255,255,255,.12));
+  box-shadow: 0 12px 32px rgba(0,0,0,.35);
+}
+.hana-more-menu.open{
+  display: block;
+}
+.hana-more-menu > button{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--fg, #e8e9ed);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.hana-more-menu > button:hover{
+  background: rgba(127,127,127,.14);
+}
+.hana-more-menu > button > svg{
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--muted);
 }
 `;
 
@@ -1825,6 +1996,159 @@ const VIEW_CLIENT = `<script id="hana-view-client">
 </script>
 `;
 
+// 顶栏真放不下时才折叠（2026-12-13 夜）。magpie 自带的折叠是硬编码「超过 5 个就收」，
+// 不管剩多少空间；反过来，全放出来又会在窄档溢出、末几项被截。这里按实际宽度算：
+// 从前往后累加每项宽度（项间至少留 GAP），最后一项后面的空间留给「更多」；
+// 放不下的尾部几项打上 data-hana-over（CSS 隐藏）并显示自己造的「更多」按钮。
+// 为什么不用 magpie 的 .tb-over / .nav-more：那两个类由 phonetabs.js 每帧重算，
+// 任何一次 MutationObserver 回调都会把分配改回固定 5 项。用另一个属性就不会打架。
+const NAV_FIT_CLIENT = `<script id="hana-nav-fit">
+(function(){
+  var nav = null, more = null, menu = null, inited = false;
+  var NARROW = "(max-width: 760px), (pointer: coarse) and (max-width: 1024px) and (max-height: 500px)";
+  var mq = window.matchMedia ? window.matchMedia(NARROW) : null;
+  var GAP = 6;
+  var ATTR = "data-hana-over";
+
+  function items(){
+    return [].slice.call(nav.querySelectorAll(":scope > button[data-view]")).filter(function(b){
+      return !b.hidden && !b.getAttribute("data-replaced");
+    });
+  }
+
+  function ensureMore(){
+    if (more && more.parentNode === nav) return more;
+    more = document.createElement("button");
+    more.type = "button";
+    more.className = "hana-more";
+    more.setAttribute("aria-haspopup", "menu");
+    more.setAttribute("aria-expanded", "false");
+    more.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><g fill="currentColor"><circle cx="4.5" cy="10" r="1.7"/><circle cx="10" cy="10" r="1.7"/><circle cx="15.5" cy="10" r="1.7"/></g></svg><span>更多</span>';
+    more.addEventListener("click", function(e){
+      e.stopPropagation();
+      if (menu && menu.classList.contains("open")) closeMenu(); else openMenu();
+    });
+    nav.appendChild(more);
+    return more;
+  }
+
+  function clearOver(){
+    var bs = nav.querySelectorAll("button[" + ATTR + "]");
+    for (var i = 0; i < bs.length; i++) bs[i].removeAttribute(ATTR);
+  }
+
+  function layout(){
+    if (!nav) return;
+    if (!mq || !mq.matches){
+      clearOver();
+      if (more) more.style.display = "none";
+      closeMenu();
+      return;
+    }
+    var m = ensureMore();
+    clearOver();
+    m.style.display = "flex";
+    var W = nav.clientWidth;
+    if (!W){ m.style.display = "none"; return; }
+    var list = items().filter(function(b){ return b !== m; });
+    var mw = Math.ceil(m.getBoundingClientRect().width) || 64;
+    var ws = list.map(function(b){ return Math.ceil(b.getBoundingClientRect().width); });
+    var sum = 0, k = 0;
+    for (var i = 0; i < ws.length; i++){
+      var add = ws[i] + (i ? GAP : 0);
+      var rest = ws.length - i - 1;
+      var reserve = rest > 0 ? mw + GAP : 0;
+      if (sum + add + reserve <= W){ sum += add; k = i + 1; }
+      else break;
+    }
+    if (k >= list.length){ m.style.display = "none"; return; }
+    for (var j = k; j < list.length; j++) list[j].setAttribute(ATTR, "");
+    closeMenu();
+  }
+
+  function ensureMenu(){
+    if (menu) return menu;
+    menu = document.createElement("div");
+    menu.className = "hana-more-menu";
+    document.body.appendChild(menu);
+    document.addEventListener("click", function(e){
+      if (!menu.classList.contains("open")) return;
+      if (menu.contains(e.target) || (more && more.contains(e.target))) return;
+      closeMenu();
+    }, true);
+    document.addEventListener("keydown", function(e){ if (e.key === "Escape") closeMenu(); });
+    return menu;
+  }
+
+  function closeMenu(){
+    if (!menu) return;
+    menu.classList.remove("open");
+    if (more) more.setAttribute("aria-expanded", "false");
+  }
+
+  function openMenu(){
+    if (!more) return;
+    var m = ensureMenu();
+    var hidden = [].slice.call(nav.querySelectorAll(":scope > button[data-view][" + ATTR + "]"));
+    m.innerHTML = "";
+    hidden.forEach(function(b){
+      var btn = document.createElement("button");
+      btn.type = "button";
+      var ic = b.querySelector(".nav-ic");
+      if (ic) btn.appendChild(ic.cloneNode(true));
+      var sp = document.createElement("span");
+      sp.textContent = (b.textContent || "").trim();
+      btn.appendChild(sp);
+      btn.addEventListener("click", function(){ closeMenu(); b.click(); });
+      m.appendChild(btn);
+    });
+    m.classList.add("open");
+    var r = more.getBoundingClientRect();
+    var mw = m.offsetWidth, mh = m.offsetHeight;
+    var left = Math.max(8, Math.min(r.right - mw, window.innerWidth - mw - 8));
+    var top = r.bottom + 6;
+    if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - mh - 6);
+    m.style.left = Math.round(left) + "px";
+    m.style.top = Math.round(top) + "px";
+    more.setAttribute("aria-expanded", "true");
+  }
+
+  var raf = 0;
+  function schedule(){
+    if (raf) return;
+    raf = requestAnimationFrame(function(){ raf = 0; layout(); });
+  }
+
+  function init(){
+    if (inited) return;
+    inited = true;
+    window.addEventListener("resize", schedule);
+    if (window.ResizeObserver){ try { new ResizeObserver(schedule).observe(nav); } catch (e) {} }
+    if (mq && mq.addEventListener) mq.addEventListener("change", schedule);
+    try {
+      new MutationObserver(schedule).observe(nav, { childList: true, attributes: true, attributeFilter: ["hidden", "class", "data-replaced"] });
+    } catch (e) {}
+    schedule();
+    setTimeout(schedule, 300);
+    setTimeout(schedule, 1200);
+  }
+
+  function start(){
+    if (inited) return true;
+    nav = document.getElementById("nav");
+    if (!nav) return false;
+    init();
+    return true;
+  }
+
+  if (!start()){
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+    setTimeout(start, 300);
+    setTimeout(start, 1200);
+    setTimeout(start, 2500);
+  }
+})();
+</script>`;
 function inject(html, vars) {
   let out = html;
   // 主题选择的初始值 + 服务端备好的变量表，直接写进页面。
@@ -1842,8 +2166,9 @@ function inject(html, vars) {
     if (/<html([^>]*)>/i.test(out)) out = out.replace(/<html([^>]*)>/i, (m) => m + BASE_SHIM + seed);
     else out = seed + out;
   }
+
   // ② 主题与隐藏规则放到 head 末尾（app.css 之后）
-  const tail = themeBlock() + adaptBlock() + hiddenBlock() + selectBlock() + focusBlock() + importBlock() + THEME_CLIENT + SELECT_CLIENT + IMPORT_CLIENT + VIEW_CLIENT;
+  const tail = themeBlock() + adaptBlock() + hiddenBlock() + selectBlock() + focusBlock() + importBlock() + THEME_CLIENT + SELECT_CLIENT + IMPORT_CLIENT + VIEW_CLIENT + NAV_FIT_CLIENT;
   if (/<\/head>/i.test(out)) out = out.replace(/<\/head>/i, tail + "</head>");
   else out += tail;
   state.rewrites += 1;
