@@ -8,7 +8,7 @@ magpie 是个很好用的东西：一个界面统一管住机器上所有 AI age
 
 这个 App 把 magpie 变成 Hana 的一部分：
 
-- **本体不自带**：首次运行从官方分发站取一份最新版（约 110 MB，校验 sha256），装完即用，不用去下载、不用记得它在哪。已经装过 magpie 的，可以在设置页直接指到它那份，跳过这次下载
+- **本体不自带**：首次运行从官方分发站按平台取一份最新版（约 110 MB，校验 sha256），装完即用。已经装过 magpie 的，可以在设置页直接指到它那份，跳过这次下载
 - **Hana 启动即拉起 magpie**（无托盘、无窗口），**Hana 关闭即随之停止** —— 进程的开关握在 Hana 手里
 - **整页工作区**：在 Hana 里直接用 magpie 的完整界面，配色跟随 Hana 主题
 - **magpie 用不上的功能可以隐藏**（只藏入口，不解除底层能力）
@@ -67,9 +67,9 @@ magpie(action="start"|"stop")  手动起停
 
 ## 已知边界
 
-- **仅 Windows**。取的是上游的 `magpie-windows-amd64.exe`（ARM 机器另有 arm64 的资产，本 App 还没接）。
-- **首次启动要取本体**：首次运行要等十几秒到一分钟（100 MB 量级，实测 2.1～8.4 MB/s），卡片里会显示百分比与字节数；之后只要几秒。
-- **离线要靠手工投放**：分发站与 GitHub 都不通时，把 `magpie-windows-amd64.exe` 放进 App 目录的 `vendor/` 再启动，它会复制进数据目录（已有本体时不覆盖）。
+- **平台**：Windows 实测可用（`magpie-windows-amd64.exe`，arm64 换 arch 同名）。macOS 与 Linux 的获取与启动已按平台接好（macOS 用 `magpie-cli-darwin-arm64`，Linux 用 `magpie-linux-amd64`，两者都是带 web UI 的 CLI 构建），但**未在真机跑过**：`magpie web` 的公告行、便携 `data/` 落点、`MAGPIE_WEB_KEY` 这三条要一台 Mac 才验得了
+- **首次启动要取本体**：首次运行要等十几秒到一分钟（100 MB 量级，实测 2.1～8.4 MB/s），卡片里会显示百分比与字节数；之后只要几秒
+- **离线要靠手工投放**：分发站与 GitHub 都不通时，把上游那一份按原名放进 App 目录的 `vendor/` 再启动（Windows 是 `magpie-windows-amd64.exe`，macOS/Linux 是 `magpie-cli-<os>-<arch>`），它会复制进数据目录，已有本体时不覆盖
 - **更新需手动**：magpie 会自更新，但 `magpie web` 模式本身不含自动更新逻辑；本 App 也不自动执行，因为更新会重启进程。
 
 ## 开发

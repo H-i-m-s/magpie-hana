@@ -20,12 +20,14 @@
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { spawn } from "node:child_process";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { userInfo } from "node:os";
 import { connect } from "node:net";
 import { createHash, randomBytes } from "node:crypto";
 import { brotliDecompressSync, gunzipSync, inflateSync, inflateRawSync } from "node:zlib";
+// 平台差异（资产名、可执行位、spawn 选项）全在那一份里，这里不写 if (platform)。
+import { platformInfo } from "./platform.mjs";
 // 托管进程的环境快照。
 //
 // 为什么要这个：magpie 靠「用户目录 + 各家 agent 的配置文件」判断本机装了哪些 agent。
@@ -3032,11 +3034,17 @@ async function handleInternal(req, res) {
 // 宣称「已验签」：sha256 能挡传输损坏与续传拼接错误，挡不了分发站自身被篡改。
 const PROVISION_FEED = "https://usemagpie.ai/api/latest";
 const PROVISION_FALLBACK_BASE = "https://github.com/yetone/magpie-releases/releases/latest/download/";
-const PROVISION_ASSET = "magpie-windows-amd64.exe";
+// 资产名按平台定（见 platform.mjs）：Windows 是 magpie-windows-amd64.exe，
+// macOS/Linux 用 magpie-cli-<os>-<arch>（带 web UI，不必碰 dmg/.app bundle）。
+// 认不出的平台在取本体前就报错，不去猜一个不存在的资产名。
 const PROVISION_BUDGET_MS = 20 * 60 * 1000;   // 整体预算：慢网络也够跑完 100MB
 const PROVISION_IDLE_MS = 60 * 1000;          // 单次连接多久没数据算卡死
 
 function msgo(e) { return e && e.message ? String(e.message) : String(e); }
+
+let PLATFORM = null;
+let PLATFORM_ERR = "";
+try { PLATFORM = platformInfo(); } catch (e) { PLATFORM_ERR = msgo(e); }
 
 // 进度只往 state 里写，界面与 App 都从 /_hana/status 读一份。
 // 字段合并而不是整个替换：下载途中只想改 got，不想把 total/version 冲掉。
@@ -3078,13 +3086,15 @@ function httpsJson(url, timeoutMs, depth = 0) {
 // 从分发站拿“当前最新版在哪、多大、sha256 是多少”。
 // 不用 GitHub API：那本匿名配额在这台机器上被耗到过 0（见 lib/update-check.mjs 的说明）。
 async function readProvisionFeed() {
+  const asset = PLATFORM ? PLATFORM.asset : "";
+  if (!asset) throw new Error(PLATFORM_ERR || `这个平台（${process.platform}/${process.arch}）没有对应的产物`);
   const j = await httpsJson(PROVISION_FEED, 15000);
-  const a = j && j.assets && j.assets[PROVISION_ASSET];
-  if (!a) throw new Error(`分发站没给出 ${PROVISION_ASSET}（版本 ${(j && j.version) || "?"}）`);
+  const a = j && j.assets && j.assets[asset];
+  if (!a) throw new Error(`分发站没给出 ${asset}（版本 ${(j && j.version) || "?"}）`);
   const sha256 = String(a.sha256 || "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error("分发站没给出 sha256，拒绝下载");
   const primary = String(a.url || "");
-  const fallback = String(a.github || "") || PROVISION_FALLBACK_BASE + PROVISION_ASSET;
+  const fallback = String(a.github || "") || PROVISION_FALLBACK_BASE + asset;
   if (!/^https:\/\//.test(primary) && !/^https:\/\//.test(fallback)) {
     throw new Error("分发站没给出可用的下载地址");
   }
@@ -3200,6 +3210,11 @@ async function provisionExe({ exe, cwd }) {
     // 原子落定：先确认目标还没出现，再改名。
     if (existsSync(exe)) { try { rmSync(part, { force: true }); } catch { /* 忽略 */ } }
     else renameSync(part, exe);
+    // Windows 不看可执行位；macOS/Linux 上必须补上，否则 spawn 直接 EACCES。
+    // 下载出来的文件默认 644，而这又是我们的常见失败态（跑不起来且只说“没权限”）。
+    if (PLATFORM && PLATFORM.executable) {
+      try { chmodSync(exe, 0o755); } catch (e) { log(`chmod 755 失败：${msgo(e)}（可能仍能跑，但很可能 EACCES）`); }
+    }
     provisionReport({ active: false, phase: "done", got: statSync(exe).size, total: statSync(exe).size });
     log(`本体已就位：${exe}（${statSync(exe).size} 字节）`);
   } catch (e) {
@@ -3230,6 +3245,7 @@ async function provisionExe({ exe, cwd }) {
 // 只覆盖这几个目录变量，其余环境照旧继承。认不出来就不动，宁可不全也不乱改。
 function realUserEnv() {
   try {
+    if (process.platform !== "win32") return unixUserEnv();
     const cur = String(process.env.USERPROFILE || "");
     const looksSandbox = cur.includes("\\.runtime-tmp") || cur.includes("/.runtime-tmp");
     const fromParts = (process.env.HOMEDRIVE || "") + (process.env.HOMEPATH || "");
@@ -3333,6 +3349,24 @@ function scheduleRespawn(delayMs) {
   try { respawnTimer.unref?.(); } catch { /* 忽略 */ }
 }
 
+// Unix（macOS / Linux）：宿主同样可能把 HOME 指到沙箱，而 magpie 靠 ~/.claude、
+// ~/.codex 这些路径认 agent。os.userInfo().homedir 在 Unix 上来自 passwd，
+// 不受 HOME 影响，比从路径里反切可靠。
+function unixUserEnv() {
+  let home = "";
+  try { home = userInfo().homedir || ""; } catch { /* 忽略 */ }
+  if (!home || !existsSync(home)) {
+    const cur = String(process.env.HOME || "");
+    const looksSandbox = cur.includes("/.runtime-tmp") || cur.includes("/.hanako");
+    if (cur && !looksSandbox && existsSync(cur)) home = cur;
+  }
+  if (!home) return null;
+  const env = { ...process.env };
+  env.HOME = home;
+  delete env.XDG_CONFIG_HOME;   // 别让它把配置写到沙箱之外的地方
+  return env;
+}
+
 // 上游连着连不上：我们守着的那个端口上已经没人了。
 // 阈值放宽一点，免得 magpie 自更新时那几秒的拒绝就把一只健康的实例请下场。
 function noteUpstreamFailure() {
@@ -3379,7 +3413,7 @@ async function startMagpie({ exe, cwd }) {
   if (!state.upstreamPortFixed) state.upstreamPortFixed = await pickFreePort();
   if (!state.webKey) state.webKey = randomBytes(24).toString("base64url");
   const addr = state.upstreamPortFixed ? `127.0.0.1:${state.upstreamPortFixed}` : "127.0.0.1:0";
-  const args = ["web", "--addr", addr, "--no-open"];
+  const args = PLATFORM ? PLATFORM.webArgs(addr) : ["web", "--addr", addr, "--no-open"];
   const childEnv = realUserEnv();
   const env = { ...(childEnv || process.env), MAGPIE_WEB_KEY: state.webKey };
   log(`spawn: ${exe} ${args.join(" ")}  (cwd=${cwd})`);
@@ -3389,7 +3423,8 @@ async function startMagpie({ exe, cwd }) {
 
   const child = spawn(exe, args, {
     cwd,
-    windowsHide: true,
+    // Windows 要 windowsHide（否则弹黑框）；macOS/Linux 没有这个选项。
+    ...(PLATFORM ? PLATFORM.spawnOptions : {}),
     stdio: ["ignore", "pipe", "pipe"],
     env,
   });

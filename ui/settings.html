@@ -253,7 +253,7 @@
     <div class="row">
       <div class="who">
         <div class="name">magpie 本体</div>
-        <div class="desc">本 App 不自带那份 exe：首次运行会从 <b>usemagpie.ai</b> 获取一份最新版（约 110 MB，下载后校验 sha256，不符就丢掉重来）。已经在本机装过 magpie 的，可以把它那份的路径填在下面，省掉这次下载。装好后 magpie 会自更新，本 App 不接管更新。</div>
+        <div class="desc">本 App 不自带那份 exe：首次运行会从 <b>usemagpie.ai</b> 获取一份最新版（100 MB 量级，下载后校验 sha256，不符就丢掉重来）。已经在本机装过 magpie 的，可以把它那份的路径填在下面，省掉这次下载。装好后 magpie 会自更新，本 App 不接管更新。</div>
       </div>
       <div class="card-right">
         <span class="save-note" id="exeSave"></span>
@@ -818,7 +818,11 @@
         savedPath = cur;
         exeInputReady = true;
       }
-      exeKv.textContent = exeText(st);
+      const txt = exeText(st);
+      // 没实测的平台挂一句提醒：能用或不能用，至少不让它看着像“已经验过”。
+      const pf = st.platform;
+      const hint = pf && pf.verified === false ? `  ·  ${pf.label} 上还没实测过` : '';
+      exeKv.textContent = txt + hint;
     }
 
     function setExeNote(text, kind, fade) {

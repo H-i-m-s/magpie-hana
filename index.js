@@ -24,6 +24,8 @@ import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+// 平台差异（资产名、二进制名、可执行位）全在那一份里，这里不写 if (platform)。
+import { platformInfo, SUPPORTED_PLATFORMS } from "./runtime/platform.mjs";
 // 更新说明：内容来自 GitHub Release，不硬编码进界面（见 lib/update-check.mjs 顶部的来源说明）。
 import { createUpdateCheck } from "./lib/update-check.mjs";
 
@@ -31,9 +33,9 @@ const APP_ID = "magpie-hana";
 const APP_VERSION = "0.5.2";
 
 const PROXY_ENTRY = "runtime/proxy.mjs";
-// vendor/ 只剩一个「手工投放点」：包内不再带二进制（2026-12-13 起），
-// 用户离线部署时把 magpie-windows-amd64.exe 放到这里，启动时会复制进 bin/。
-const VENDOR_EXE = "vendor/magpie-windows-amd64.exe";
+// vendor/ 是个「手工投放点」：包内不带二进制（2026-12-13 起）。用户离线部署时
+// 把上游那一份按原名放进去，启动时会复制进 bin/。文件名按平台定，见 runtime/platform.mjs
+// （Windows 是 magpie-windows-amd64.exe，macOS 是 magpie-cli-darwin-arm64 这类）。
 // 与 manifest 里 contributes.cards[].service.id 一致：宿主据此把卡片挂到本服务
 const SERVICE_ID = "magpie-ui";
 
@@ -67,7 +69,12 @@ export default defineApp(async (sdk) => {
   // Windows 上后者会得到 C:/... 而非 C:\...，且对含空格的路径不够稳。
   const appRoot = dirname(fileURLToPath(import.meta.url));
   const binDir = join(dataDir, "bin");
-  const exePath = join(binDir, "magpie.exe");
+  // 平台描述（资产名、二进制名、可执行位）。认不出的平台先记着，等真要启动时再报：
+  // 在装载期就 throw 会让整个 App failed，连状态页都看不到原因。
+  let PLATFORM = null;
+  let platformError = "";
+  try { PLATFORM = platformInfo(); } catch (e) { platformError = msgOf(e); }
+  const exePath = join(binDir, PLATFORM ? PLATFORM.binary : "magpie.exe");
   const magpieDataDir = join(binDir, "data");
   const runtimeFile = join(dataDir, "runtime.json");
   const uiFile = join(dataDir, "ui.json");
@@ -163,6 +170,12 @@ export default defineApp(async (sdk) => {
   // 为什么不在这里下：AppHost 的出站白名单只列了 127.0.0.1 / GitHub，
   // 而且 sdk.network 的响应上限是 8MB；代理进程是 network: external，不受这两条约束。
   function resolveExe() {
+    if (!PLATFORM) {
+      const e = new Error(platformError
+        || `这个平台（${process.platform}/${process.arch}）还没有接上：目前支持 ${SUPPORTED_PLATFORMS.join(", ")}`);
+      e.code = "unsupported-platform";
+      throw e;
+    }
     if (existsSync(exePath)) return { path: exePath, source: "bin" };
 
     const override = String(state.exeOverride || "").trim();
@@ -178,7 +191,9 @@ export default defineApp(async (sdk) => {
       return { path: override, source: "configured" };
     }
 
-    const vendor = join(appRoot, VENDOR_EXE);
+    // 手工投放点用上游的资产名：Windows 是 magpie-windows-amd64.exe，
+    // macOS/Linux 是 magpie-cli-<os>-<arch>（见 runtime/platform.mjs）。
+    const vendor = join(appRoot, "vendor", PLATFORM.asset);
     if (existsSync(vendor)) return { path: copyVendorExe(vendor), source: "vendor" };
 
     return { path: exePath, source: "download" };
@@ -434,8 +449,11 @@ export default defineApp(async (sdk) => {
           state.lastError = msgOf(e);
           err(`启动失败（第 ${i + 1} 次）：${state.lastError}`);
           reusePort = false;   // 反正接下来一定换端口
-          // 路径指错了就是错了，重试四次也只是把同一个错误重复四遍。
-          if (e && e.code === "bad-exe-path") { state.phase = "error"; throw e; }
+          // 路径指错了、平台没接上，都是定了的事，不是环境抖动：重试四次只是把同一个错误重复四遍。
+          if (e && (e.code === "bad-exe-path" || e.code === "unsupported-platform")) {
+            state.phase = "error";
+            throw e;
+          }
           if (e && e.code === "port-busy" && portBusyLeft > 0) {
             portBusyLeft -= 1;
             log(`上次那个端口被占了，换个端口重试（这一趟会是新的源，magpie 自己的记忆这一轮读不回来）`);
@@ -517,6 +535,9 @@ export default defineApp(async (sdk) => {
       `只读缓存：${proxy?.cache ? `${proxy.cache.entries} 条在缓 / 命中 ${proxy.cache.hit}，过期回源 ${proxy.cache.stale}（后台刷新 ${proxy.cache.refresh}），因写入作废 ${proxy.cache.cleared} 次，首次回源 ${proxy.cache.miss}` : "—"}`,
       `magpie 进程：${state.magpiePid || proxy?.magpiePid || "—"}`,
       `隐藏的功能：${state.hidden.join(", ") || "（无）"}`,
+      `平台：${PLATFORM
+        ? `${PLATFORM.label} ${PLATFORM.arch} · ${PLATFORM.asset}${PLATFORM.verified ? "（已实测）" : "（未实测）"}`
+        : (platformError || `${process.platform}/${process.arch}`)}`,
       `magpie 本体：${exeSourceLabel()}`,
       `记住的页面：${proxy?.view || readSavedView() || "（还没记过）"}`,
     ];
@@ -782,6 +803,11 @@ export default defineApp(async (sdk) => {
               override: state.exeOverride,
             },
             provision: state.provision || null,
+            // 平台：设置页用它提醒「本平台未实测」。认不出的平台把原因一并给出。
+            platform: PLATFORM ? {
+              id: PLATFORM.id, label: PLATFORM.label, arch: PLATFORM.arch,
+              asset: PLATFORM.asset, binary: PLATFORM.binary, verified: PLATFORM.verified,
+            } : { error: platformError || `${process.platform}/${process.arch}` },
           });
         } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 500); }
       });

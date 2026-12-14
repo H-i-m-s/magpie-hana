@@ -1,10 +1,48 @@
 {
-  "asset": "magpie-windows-amd64.exe",
   "feed": "https://usemagpie.ai/api/latest",
   "fallbackBase": "https://github.com/yetone/magpie-releases/releases/latest/download/",
-  "verifiedVersion": "0.1.6462",
-  "verifiedSha256": "d608064c1a6d86f0a50225a6eda4c1d8c0e4489185c61ff0fdd21925035d6869",
-  "verifiedSize": 113375232,
-  "verifiedAt": "2026-12-13",
-  "note": "包内不再携带 exe。首次运行由 runtime/proxy.mjs 从 feed 取最新版、校验 sha256 后落到 app-data/bin/magpie.exe。这里记的只是发版时人工核对过的一份锚点：上游一天能发好几版（核对这次时刚从 0.1.6343 跳到 0.1.6462），所以程序不读它，也不参与下载决策。Windows 产物没有 Authenticode 签名（实测 NotSigned），校验只到 sha256 这一层。"
+  "assets": {
+    "win32-amd64": {
+      "asset": "magpie-windows-amd64.exe",
+      "binary": "magpie.exe",
+      "executable": false,
+      "verified": {
+        "version": "0.1.6462",
+        "sha256": "d608064c1a6d86f0a50225a6eda4c1d8c0e4489185c61ff0fdd21925035d6869",
+        "size": 113375232,
+        "at": "2026-12-13"
+      }
+    },
+    "win32-arm64": {
+      "asset": "magpie-windows-arm64.exe",
+      "binary": "magpie.exe",
+      "executable": false,
+      "verified": null
+    },
+    "darwin-arm64": {
+      "asset": "magpie-cli-darwin-arm64",
+      "binary": "magpie",
+      "executable": true,
+      "verified": null
+    },
+    "darwin-amd64": {
+      "asset": "magpie-cli-darwin-amd64",
+      "binary": "magpie",
+      "executable": true,
+      "verified": null
+    },
+    "linux-amd64": {
+      "asset": "magpie-linux-amd64",
+      "binary": "magpie",
+      "executable": true,
+      "verified": null
+    },
+    "linux-arm64": {
+      "asset": "magpie-linux-arm64",
+      "binary": "magpie",
+      "executable": true,
+      "verified": null
+    }
+  },
+  "note": "包内不再携带二进制。首次运行时由 runtime/proxy.mjs 按 platform.mjs 选资产、从 feed 取最新版、校验 sha256 后落到 app-data/bin/<binary>，macOS/Linux 再补 chmod 755。这里只有 Windows amd64 有一份人工核对过的锚点（upstream 一天能发好几版，程序不读这个文件，也不参与下载决策）；darwin/linux 的资产名来自 feed 的键名，但整条获取与启动链路未在真机跑过，见 platform.mjs 顶部那三条待验证项。Windows 产物没有 Authenticode 签名（实测 NotSigned），校验只到 sha256 这一层。"
 }
