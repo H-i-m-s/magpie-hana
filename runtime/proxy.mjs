@@ -3190,6 +3190,10 @@ async function pollVideo(taskId) {
   }
 
   // 完成了：先把成品拿到本机，再报成功。
+  // 抛完上面的 await 之后要重新抢一次锁：两个并发的 query（宿主轮询 + 手动查）
+  // 会同时走到这里，先到的那个下载，后到的那个必须退回去，否则同一段视频会
+  // 落两份文件、白跑一次流量。
+  if (job.downloading || job.status === "success") return { ok: true, status: "running" };
   job.downloading = true;
   try {
     const inlineUrl = String((j && (j.url || (j.video && (j.video.url || j.video.file_url)) || (j.data && j.data.url))) || "");
