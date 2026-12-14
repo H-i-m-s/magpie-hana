@@ -1313,6 +1313,11 @@ html:root header.top #nav .nav-ic{
 html:root header.top #nav::-webkit-scrollbar{
   display: none !important;
 }
+/* 首屏等待期：滑块藏住，见 NAV_THUMB_CLIENT。字体与文案分批到齐时按钮会重排几次，
+   每次都把滑块揠回正确位置，看着就是抽搐；先藏着，位置定住 240ms 再淡入。 */
+html:root[data-navthumb="wait"] header.top #nav > .thumb{
+  opacity: 0 !important;
+}
 html:root header.top .actions{
   grid-area: actions !important;
   margin-left: 0 !important;
@@ -2020,12 +2025,16 @@ const VIEW_CLIENT = `<script id="hana-view-client">
 // window resize 时对 .segs 重算一次。于是在字体就绪这个时刻，nav 的滑块没人管。
 //
 // 这里补上这一刀，算法照 magpie 的 thumbTo：位置以 nav 的 padding box 起算，
-// 带缩放比与滚动补偿；宽度取按钮自身的 offsetWidth。只在偏差超过 1px 时动手，
-// 写之前加 .still 关掉过渡，写完强制一次布局再放回 —— 与它自己的 thumbsPut 同款，
-// 免得看见滑块从错位的地方滑过来。正在做 glide 动画时一律让路。
+// 带缩放比与滚动补偿；宽度取按钮自身的 offsetWidth。
+//
+// 光对表不够：字体与本地化文案是分批到的，按钮每重排一次就拉一次滑块，
+// 看得见的就是“抽几下才归位”。所以首屏先把它藏住（CSS 里 data-navthumb="wait"），
+// 这期间不停对表，位置连着两次不变、字体也齐了才淡入 —— 下面那段 converge。
+// 之后只有窗口尺寸变化与切页才再对表，不再自行蹦哒。
 const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
 (function(){
-  var nav = null, raf = 0, started = false;
+  var nav = null, waiting = true, fontsReady = false, started = false;
+  var stableSig = "", stableN = 0, timer = 0;
 
   function gliding(th){
     if (!th.getAnimations) return false;
@@ -2034,35 +2043,61 @@ const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
     return false;
   }
 
-  function place(){
+  // 当前页签下滑块应该在哪；拿不到（还没建出来、页签没宽度）就返回 null
+  function compute(){
     if (!nav) nav = document.getElementById("nav");
-    if (!nav) return;
+    if (!nav) return null;
     var th = nav.querySelector(":scope > .thumb");
     var on = nav.querySelector(":scope > .on");
-    if (!th || !on) return;
-    if (gliding(th)) return;                      // 正在滑：让它自己滑完
+    if (!th || !on) return null;
     var w = on.offsetWidth;
-    if (!w) return;
+    if (!w) return null;
     var b = nav.getBoundingClientRect(), r = on.getBoundingClientRect();
     var s = nav.offsetWidth ? b.width / nav.offsetWidth : 1;
     var x = Math.round((r.left - b.left) / s - nav.clientLeft + (nav.scrollWidth > nav.clientWidth ? nav.scrollLeft : 0));
     var y = 0;
     if (nav.clientHeight > on.offsetHeight + 8)
       y = Math.round((r.top - b.top) / s - nav.clientTop + (nav.scrollHeight > nav.clientHeight ? nav.scrollTop : 0)) - 2;
-    var cs = getComputedStyle(th);
-    var m = new DOMMatrixReadOnly(cs.transform === "none" ? undefined : cs.transform);
-    var cw = parseFloat(cs.width) || 0;
-    if (Math.abs(m.m41 - x) < 1 && Math.abs(m.m42 - y) < 1 && Math.abs(cw - w) < 1) return;
-    th.classList.add("still");
-    th.style.transform = y ? "translate(" + x + "px, " + y + "px)" : "translateX(" + x + "px)";
-    th.style.width = w + "px";
-    void th.offsetWidth;
-    th.classList.remove("still");
+    return { th: th, x: x, y: y, w: w, sig: x + "/" + y + "/" + w };
   }
 
-  function schedule(){
-    if (raf) return;
-    raf = requestAnimationFrame(function(){ raf = 0; place(); });
+  // 已经在位置上就不写，免得白造一顿重排；写时关掉过渡，不让人看见它滑过去
+  function apply(p){
+    if (!p || gliding(p.th)) return false;
+    var cs = getComputedStyle(p.th);
+    var m = new DOMMatrixReadOnly(cs.transform === "none" ? undefined : cs.transform);
+    var cw = parseFloat(cs.width) || 0;
+    if (Math.abs(m.m41 - p.x) < 1 && Math.abs(m.m42 - p.y) < 1 && Math.abs(cw - p.w) < 1) return true;
+    p.th.classList.add("still");
+    p.th.style.transform = p.y ? "translate(" + p.x + "px, " + p.y + "px)" : "translateX(" + p.x + "px)";
+    p.th.style.width = p.w + "px";
+    void p.th.offsetWidth;
+    p.th.classList.remove("still");
+    return true;
+  }
+
+  // 首屏：藏着的这段时间里一直对表，位置连着两次不变且字体已齐才露出来
+  function converge(){
+    if (!waiting) return;
+    var p = compute();
+    if (p && apply(p)) {
+      if (p.sig === stableSig) stableN++; else { stableSig = p.sig; stableN = 0; }
+      if (fontsReady && stableN >= 2) { reveal(); return; }
+    }
+    timer = setTimeout(converge, 120);
+  }
+
+  function reveal(){
+    if (!waiting) return;
+    waiting = false;
+    clearTimeout(timer);
+    document.documentElement.removeAttribute("data-navthumb");
+  }
+
+  // 露出来之后：只在大窗口变化与换页时对表
+  function settle(){
+    if (waiting) return;
+    apply(compute());
   }
 
   function start(){
@@ -2070,21 +2105,21 @@ const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
     nav = document.getElementById("nav");
     if (!nav) return;
     started = true;
-    window.addEventListener("resize", schedule);
-    // 字体换上、图标与本地化文案都落地之后，各按钮的宽度才定下来
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule).catch(function(){});
-    if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener("loadingdone", schedule);
-    window.addEventListener("load", schedule);
-    [200, 700, 1500, 3000, 6000].forEach(function(d){ setTimeout(schedule, d); });
-    // 换页：等它自己滑完再对一次表；滑到一半时 place() 会让路
+    if (document.fonts && document.fonts.ready)
+      document.fonts.ready.then(function(){ fontsReady = true; }).catch(function(){ fontsReady = true; });
+    setTimeout(function(){ fontsReady = true; }, 2500);
+    converge();
+    window.addEventListener("resize", settle);
+    window.addEventListener("load", settle);
+    // 换页：等它自己滑完再对一次表；滑到一半时 apply() 会让路
     if (window.MutationObserver) {
       try {
         new MutationObserver(function(recs){
           for (var i = 0; i < recs.length; i++) {
             var t = recs[i].target;
             if (t && t.classList && t.classList.contains("on")) {
-              setTimeout(schedule, 300);
-              setTimeout(schedule, 900);
+              setTimeout(settle, 300);
+              setTimeout(settle, 900);
               return;
             }
           }
@@ -2093,10 +2128,12 @@ const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
     }
   }
 
+  document.documentElement.setAttribute("data-navthumb", "wait");
   if (document.readyState !== "loading") start();
   else document.addEventListener("DOMContentLoaded", start);
-  setTimeout(start, 400);
-  setTimeout(start, 1500);
+  setTimeout(start, 300);
+  setTimeout(start, 1200);
+  setTimeout(reveal, 5000);          // 兜底：再怎么慢也不能一直没有高亮
 })();
 </script>`;
 
