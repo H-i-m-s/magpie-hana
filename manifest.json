@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "magpie-hana",
   "name": "Magpie-Hana",
-  "version": "1.1.3",
-  "description": "把 magpie（yetone 的多 agent 模型统一管理器）包装成 Hana 的原生一部分，安装插件后自动配置好生图供应商：首次运行自动获取 magpie 本体（也可指定本机已装的那一份）、装完即用；Hana 启动即拉起无托盘的 magpie web，Hana 关闭即随之停止；一张卡片内嵌 magpie 官方界面，配色可跟随 Hana 主题或固定为指定主题，可按需隐藏用不到的功能；magpie 工具让 Agent 能查模型清单、额度、各 agent 当前模型并直接切换。内置 magpie 为 MIT 许可（© 2026 yetone），原件见 vendor/LICENSE-magpie。",
+  "version": "1.2.0",
+  "description": "把 magpie（yetone 的多 agent 模型统一管理器）包装成 Hana 的原生一部分，安装插件后自动配置好媒体供应商：生图、生视频、语音合成、语音识别四路都跟着 magpie 里实际能跑的模型走；首次运行自动获取 magpie 本体（也可指定本机已装的那一份）、装完即用；Hana 启动即拉起无托盘的 magpie web，Hana 关闭即随之停止；一张卡片内嵌 magpie 官方界面，配色可跟随 Hana 主题或固定为指定主题，可按需隐藏用不到的功能；magpie 工具让 Agent 能查模型清单、额度、各 agent 当前模型并直接切换。内置 magpie 为 MIT 许可（© 2026 yetone），原件见 vendor/LICENSE-magpie。",
   "entry": "index.js",
   "icon": "assets/icon.svg",
   "minAppVersion": "0.1023.0",
@@ -50,6 +50,15 @@
           },
           "media": {
             "imageGeneration": {
+              "models": []
+            },
+            "videoGeneration": {
+              "models": []
+            },
+            "speechGeneration": {
+              "models": []
+            },
+            "speechRecognition": {
               "models": []
             }
           }

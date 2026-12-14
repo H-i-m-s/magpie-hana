@@ -30,7 +30,7 @@ import { platformInfo, SUPPORTED_PLATFORMS } from "./runtime/platform.mjs";
 import { createUpdateCheck } from "./lib/update-check.mjs";
 
 const APP_ID = "magpie-hana";
-const APP_VERSION = "0.5.2";
+const APP_VERSION = "0.6.0";
 
 const PROXY_ENTRY = "runtime/proxy.mjs";
 // vendor/ 是个「手工投放点」：包内不带二进制（2026-12-13 起）。用户离线部署时
@@ -584,13 +584,43 @@ export default defineApp(async (sdk) => {
     return { text: lines.join("\n"), data: { phase: state.phase, proxy, gateway: up } };
   }
 
+  // magpie 的默认模型列表只含对话模型，媒体模型要按 kind 过滤才会列出来。
+  // 工具如果只报默认列表，Agent 会以为 magpie 不会生图、不会说人话。
+  const MEDIA_KINDS = [
+    ["image", "图片"],
+    ["video", "视频"],
+    ["speech", "语音合成"],
+    ["transcription", "语音识别"],
+  ];
+
   async function actModels() {
     const j = await gatewayJson("/v1/models");
     const list = Array.isArray(j.data) ? j.data : [];
-    const text = list.length
+    const groups = await Promise.all(MEDIA_KINDS.map(async ([kind, label]) => {
+      try {
+        const r = await gatewayJson(`/v1/models?kind=${kind}`);
+        return { kind, label, list: Array.isArray(r.data) ? r.data : [] };
+      } catch (e) {
+        return { kind, label, list: [], error: msgOf(e) };
+      }
+    }));
+
+    const parts = [`对话（${list.length} 个）：`];
+    parts.push(list.length
       ? list.map((m) => `• ${m.id}${m.display_name ? `  （${m.display_name}）` : ""}`).join("\n")
-      : "（没有可用的模型）";
-    return { text: `magpie 当前提供 ${list.length} 个模型：\n${text}`, data: { models: list } };
+      : "（没有可用的对话模型）");
+    const mediaData = {};
+    for (const g of groups) {
+      mediaData[g.kind] = g.list;
+      if (!g.list.length && !g.error) continue;
+      parts.push("");
+      parts.push(`${g.label}（${g.list.length} 个）：`);
+      parts.push(g.list.length
+        ? g.list.map((m) => `• ${m.id}${m.display_name ? `  （${m.display_name}）` : ""}`).join("\n")
+        : `（没取到：${g.error}）`);
+    }
+    const total = list.length + groups.reduce((n, g) => n + g.list.length, 0);
+    return { text: `magpie 当前提供 ${total} 个模型：\n${parts.join("\n")}`, data: { models: list, media: mediaData } };
   }
 
   async function actQuotas() {
@@ -764,7 +794,7 @@ export default defineApp(async (sdk) => {
       name: "magpie",
       description:
         "Magpie：操作本机 magpie（多 agent 模型统一管理器）的工具（一个 App 一个同名工具，action 选动作）。" +
-        "status=托管状态/端口/网关健康状况；models=列出 magpie 当前提供的全部模型（provider/model 形式）；" +
+        "status=托管状态/端口/网关健康状况；models=列出 magpie 当前提供的全部模型（含图片/视频/语音合成/语音识别四类媒体模型）；" +
         "quotas=各订阅的额度余量；agents=按来源分组看可用模型；use=（预留，切模型请在 Magpie 工作区操作）；" +
         "start/stop=手动起停托管的 magpie；hidden=查看或设置在工作区里隐藏哪些功能（传 hidden 数组，如 [\"library\",\"sessions\",\"routing\"]）；" +
         "theme=查看或设置卡片配色（传 theme：\"auto\" 跟随 Hana 当前主题，或指定 Hana 主题名如 midnight、warm-paper、coral）；" +
@@ -996,10 +1026,10 @@ export default defineApp(async (sdk) => {
     try { await updateCheck.check(); } catch (e) { warn(`开场检查更新失败：${msgOf(e)}`); }
   })());
 
-  // ── 生图供应商（app/media.provide）────────────────────────────────────────
+  // ── 媒体供应商（app/media.provide）─────────────────────────────────────────
   // 把 magpie 网关接成 Hana 的媒体提供方：装完就在「多媒体」里出现一个叫 magpie 的
-  // 供应商，模型表跟着网关里会画的模型走。注册本身不需要 magpie 在跑（刷模型表时
-  // 才去问网关）。具体见 media/provider.mjs 的头注释。
+  // 供应商，四条通道（生图 / 生视频 / 语音合成 / 语音识别）的模型表跟着网关走。
+  // 注册本身不需要 magpie 在跑（刷模型表时才去问网关）。具体见 media/provider.mjs。
   try {
     const { registerMagpieMedia } = await import("./media/provider.mjs");
     // proxyBase 传一个取值函数：注册发生在 apply 里，那时代理还没起、端口还是 0。
@@ -1011,11 +1041,11 @@ export default defineApp(async (sdk) => {
     });
     state.mediaProvider = media.providerId;
     state.mediaOk = true;
-    log(`生图供应商已注册：provider=${media.providerId} adapter=${media.adapterId}`);
+    log(`媒体供应商已注册：provider=${media.providerId} adapters=${(media.adapterIds || []).join(", ")}`);
   } catch (e) {
     state.mediaOk = false;
     state.mediaError = msgOf(e);
-    err(`生图供应商注册失败：${msgOf(e)}`
+    err(`媒体供应商注册失败：${msgOf(e)}`
       + "（若是权限没给：设置 → 应用 → 应用能力 里打开 app/media.provide 后重载）");
   }
 

@@ -21,7 +21,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { spawn } from "node:child_process";
 import { createReadStream, createWriteStream, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { userInfo } from "node:os";
 import { connect } from "node:net";
 import { createHash, randomBytes } from "node:crypto";
@@ -2695,6 +2695,20 @@ const DRAW_TIMEOUT_MS = 5 * 60 * 1000 + 30 * 1000;   // magpie 那边上限 5 �
 const DRAW_MAX_BYTES = 64 * 1024 * 1024;
 const DRAW_MAX_REF_BYTES = 20 * 1024 * 1024;           // 单张参考图上限
 
+// 语音合成 / 转写 / 视频：和生图一样在本进程跑。
+// App 进程读不了会话附件、写不了大文件、出站还有白名单；只有本进程能
+// 「网关 → 文件 → 落盘」一条龙做完，App 侧只报一个路径或一段文字。
+const SPEECH_TIMEOUT_MS = 3 * 60 * 1000;
+const AUDIO_MAX_BYTES = 64 * 1024 * 1024;
+const TRANSCRIBE_TIMEOUT_MS = 5 * 60 * 1000;
+const TRANSCRIBE_MAX_AUDIO_BYTES = 200 * 1024 * 1024;
+const VIDEO_SUBMIT_TIMEOUT_MS = 2 * 60 * 1000;
+const VIDEO_DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000;
+const VIDEO_MAX_BYTES = 512 * 1024 * 1024;
+const VIDEO_POLL_TIMEOUT_MS = 20 * 1000;
+const MEDIA_JOB_TTL_MS = 60 * 60 * 1000;
+const videoJobs = new Map();   // 本 App 的 taskId -> { magpieId, status, files, error, ... }
+
 const MIME_OF_IMAGE_EXT = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -2864,6 +2878,347 @@ async function runDraw(b) {
   return { ok: true, model: j.model || model, files, usage: j.usage || null, ms };
 }
 
+// ── 语音合成 ──────────────
+const MIME_OF_AUDIO_EXT = {
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".opus": "audio/opus",
+  ".flac": "audio/flac",
+  ".webm": "audio/webm",
+  ".amr": "audio/amr",
+};
+
+function audioMimeOf(p) {
+  const s = String(p || "").toLowerCase();
+  const i = s.lastIndexOf(".");
+  return (i >= 0 && MIME_OF_AUDIO_EXT[s.slice(i)]) || "application/octet-stream";
+}
+
+function extOfAudioMime(mime, fallback) {
+  const m = String(mime || "").toLowerCase();
+  if (m.includes("mpeg") || m.includes("mp3")) return ".mp3";
+  if (m.includes("wav") || m.includes("pcm")) return ".wav";
+  if (m.includes("opus")) return ".opus";
+  if (m.includes("ogg")) return ".ogg";
+  if (m.includes("mp4") || m.includes("m4a") || m.includes("aac")) return ".m4a";
+  if (m.includes("flac")) return ".flac";
+  if (m.includes("webm")) return ".webm";
+  return fallback || ".wav";
+}
+
+// 网关的错误体不一定有固定形状，统一挑出一条能读的话。
+function upstreamSay(text, status, what) {
+  let said = String(text || "").slice(0, 400);
+  try {
+    const ej = JSON.parse(text);
+    said = (ej && ej.error && (ej.error.message || ej.error)) || (ej && ej.message) || said;
+    if (typeof said !== "string") said = JSON.stringify(said).slice(0, 400);
+  } catch { /* 原样 */ }
+  return `${what}（HTTP ${status}）：${said}`;
+}
+
+function stampName(prefix, ext) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  return `${prefix}-${stamp}${ext}`;
+}
+
+// 文本 → 音频。magpie 这条通道是同步的（回的是音频字节），所以一次调用就能拿到。
+async function runSpeech(b) {
+  const model = String(b.model || "").trim();
+  const text = String(b.text || b.prompt || "").trim();
+  if (!model) return { ok: false, error: "语音合成需要 model" };
+  if (!text) return { ok: false, error: "语音合成需要 text（要读出来的那段字）" };
+  const outDir = String(b.outDir || "").trim() || join(process.cwd(), "generated");
+  const tmpDir = String(b.tmpDir || "").trim() || join(process.cwd(), "tmp", "speech-" + Date.now().toString(36));
+
+  const body = { model, input: text };
+  const voice = String(b.voice || b.voiceId || "").trim();
+  if (voice) body.voice = voice;
+  for (const k of ["speed", "response_format"]) {
+    if (b[k] !== undefined && b[k] !== null && b[k] !== "") body[k] = b[k];
+  }
+
+  const t0 = Date.now();
+  let res;
+  try {
+    res = await fetchTimed(GATEWAY_BASE + "/v1/audio/speech", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer magpie-hanako",
+        "user-agent": "magpie-hana/1",
+        accept: "audio/*",
+      },
+      body: JSON.stringify(body),
+    }, SPEECH_TIMEOUT_MS);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    return { ok: false, error: /abort/i.test(msg) ? "语音合成超时（3 分钟）" : "连不上 magpie 网关：" + msg };
+  }
+  if (!res.ok) {
+    let said = "";
+    try { said = await res.text(); } catch { /* 无正文 */ }
+    return { ok: false, error: upstreamSay(said, res.status, "magpie 语音合成失败") };
+  }
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (!buf.length) return { ok: false, error: "magpie 回了空音频" };
+  if (buf.length > AUDIO_MAX_BYTES) {
+    return { ok: false, error: `音频太大（${Math.round(buf.length / 1048576)}MB），不落盘` };
+  }
+  const ct = res.headers && res.headers.get ? res.headers.get("content-type") : "";
+  const ext = extOfAudioMime(ct, ".wav");
+  const name = stampName("magpie-tts", ext);
+  mkdirSync(tmpDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(tmpDir, name), buf);
+  renameSync(join(tmpDir, name), join(outDir, name));
+
+  const ms = Date.now() - t0;
+  log(`语音合成完成：${model} → ${name}（${(buf.length / 1024).toFixed(0)}KB，${(ms / 1000).toFixed(1)}s）`);
+  return { ok: true, model, files: [name], bytes: buf.length, ms };
+}
+
+// 音频 → 文本。走 OpenAI 的 multipart 形状。
+async function runTranscribe(b) {
+  const model = String(b.model || "").trim();
+  const p = String(b.path || "").trim();
+  if (!p) return { ok: false, error: "转写需要音频文件的绝对路径" };
+  if (!model) return { ok: false, error: "转写需要 model" };
+  if (typeof FormData !== "function" || typeof Blob !== "function") {
+    return { ok: false, error: `这个 Node 运行时（${process.version}）没有全局 FormData/Blob，发不出转写请求` };
+  }
+  let buf;
+  try {
+    buf = readFileSync(p);
+  } catch (e) {
+    const code = (e && e.code) || (e && e.message) || e;
+    return { ok: false, error: `读不到要转写的音频（${code}）：${p}` };
+  }
+  if (!buf.length) return { ok: false, error: `音频是空文件：${p}` };
+  if (buf.length > TRANSCRIBE_MAX_AUDIO_BYTES) {
+    return { ok: false, error: `音频太大（${Math.round(buf.length / 1048576)}MB），转写通道上限 200MB` };
+  }
+
+  const form = new FormData();
+  form.set("file", new Blob([buf], { type: audioMimeOf(p) }), basename(p) || "audio");
+  form.set("model", model);
+  const language = String(b.language || "").trim();
+  if (language) form.set("language", language);
+
+  const t0 = Date.now();
+  let res;
+  try {
+    res = await fetchTimed(GATEWAY_BASE + "/v1/audio/transcriptions", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer magpie-hanako",
+        "user-agent": "magpie-hana/1",
+        accept: "application/json",
+      },
+      body: form,
+    }, TRANSCRIBE_TIMEOUT_MS);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    return { ok: false, error: /abort/i.test(msg) ? "转写超时（5 分钟）" : "连不上 magpie 网关：" + msg };
+  }
+  const raw = await res.text();
+  if (!res.ok) return { ok: false, error: upstreamSay(raw, res.status, "magpie 转写失败") };
+  let text = "";
+  let durationMs = null;
+  try {
+    const j = JSON.parse(raw);
+    text = String((j && (j.text ?? j.transcription ?? j.transcript)) || "");
+    if (j && Number.isFinite(Number(j.duration))) durationMs = Math.round(Number(j.duration) * 1000);
+  } catch { text = raw; }
+  text = text.trim();
+  if (!text) return { ok: false, error: "magpie 回了空转写结果（可能这段音频里没有可识别的语音）" };
+
+  const ms = Date.now() - t0;
+  log(`转写完成：${model}，${text.length} 字（${(ms / 1000).toFixed(1)}s）`);
+  return { ok: true, text, model, language: language || null, durationMs, ms };
+}
+
+// ── 视频 ──────────────
+// 视频是异步任务：提交拿 id → 轮询 → 完成后下载。
+// 本进程拿 taskId 记账，App 那边 query 只问本进程，不必知道 magpie 的 id。
+function sweepVideoJobs() {
+  const now = Date.now();
+  for (const [k, v] of videoJobs) if (now - (v.startedAt || 0) > MEDIA_JOB_TTL_MS) videoJobs.delete(k);
+}
+
+function videoStateOf(rec) {
+  const s = String((rec && (rec.status || rec.state)) || "").toLowerCase();
+  if (["completed", "complete", "succeeded", "success", "done", "ready", "finished"].includes(s)) return "done";
+  if (["failed", "error", "cancelled", "canceled", "expired"].includes(s)) return "failed";
+  return "running";
+}
+
+function magpieVideoIdOf(j) {
+  return String(
+    (j && (j.id || j.video_id || j.task_id || j.request_id))
+    || (j && j.video && j.video.id)
+    || (j && j.data && j.data.id)
+    || "",
+  ).trim();
+}
+
+async function startVideo(b) {
+  const model = String(b.model || "").trim();
+  const prompt = String(b.prompt || "").trim();
+  if (!model) return { ok: false, error: "视频需要 model" };
+  if (!prompt) return { ok: false, error: "视频需要 prompt（要拍什么）" };
+  const outDir = String(b.outDir || "").trim() || join(process.cwd(), "generated");
+  const tmpDir = String(b.tmpDir || "").trim() || join(process.cwd(), "tmp", "video-" + Date.now().toString(36));
+
+  const refs = Array.isArray(b.references) ? b.references : [];
+  const init = {
+    method: "POST",
+    headers: {
+      authorization: "Bearer magpie-hanako",
+      "user-agent": "magpie-hana/1",
+      accept: "application/json",
+    },
+  };
+  if (refs.length) {
+    // 有参考图时走 OpenAI 的 multipart 形状（input_reference）。
+    const first = refs[0];
+    const rp = first && typeof first === "object" ? String(first.path || "") : "";
+    const rurl = first && typeof first === "object" ? String(first.url || "") : "";
+    const form = new FormData();
+    form.set("model", model);
+    form.set("prompt", prompt);
+    for (const k of ["size", "seconds", "duration"]) {
+      if (b[k] !== undefined && b[k] !== null && b[k] !== "") form.set(k, String(b[k]));
+    }
+    try {
+      if (rp) {
+        const ibuf = readFileSync(rp);
+        form.set("input_reference", new Blob([ibuf], { type: imageMimeOf(rp) }), basename(rp) || "reference.png");
+      } else if (/^(https?:|data:)/i.test(rurl)) {
+        form.set("input_reference", rurl);
+      } else {
+        return { ok: false, error: "参考图既不是本机路径也不是 URL，没法交给 magpie" };
+      }
+    } catch (e) {
+      const code = (e && e.code) || (e && e.message) || e;
+      return { ok: false, error: `读不到参考图（${code}）：${rp || rurl}` };
+    }
+    init.body = form;
+  } else {
+    const body = { model, prompt };
+    for (const k of ["size", "seconds", "duration", "resolution"]) {
+      if (b[k] !== undefined && b[k] !== null && b[k] !== "") body[k] = b[k];
+    }
+    init.headers["content-type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+
+  const t0 = Date.now();
+  let res;
+  try {
+    res = await fetchTimed(GATEWAY_BASE + "/v1/videos", init, VIDEO_SUBMIT_TIMEOUT_MS);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    return { ok: false, error: /abort/i.test(msg) ? "提交视频任务超时" : "连不上 magpie 网关：" + msg };
+  }
+  const raw = await res.text();
+  if (!res.ok) return { ok: false, error: upstreamSay(raw, res.status, "magpie 提交视频任务失败") };
+  let j = null;
+  try { j = JSON.parse(raw); } catch { return { ok: false, error: `magpie 的回包不是 JSON：${raw.slice(0, 200)}` }; }
+  const magpieId = magpieVideoIdOf(j);
+  if (!magpieId) return { ok: false, error: `magpie 接了任务但没给 id：${raw.slice(0, 200)}` };
+
+  const taskId = `magpie-video-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  videoJobs.set(taskId, {
+    magpieId,
+    status: "running",
+    files: [],
+    error: "",
+    outDir,
+    tmpDir,
+    model,
+    startedAt: Date.now(),
+    downloading: false,
+  });
+  log(`视频任务已提交：${model} → magpie ${magpieId}（${Date.now() - t0}ms）`);
+  return { ok: true, taskId, magpieId };
+}
+
+async function pollVideo(taskId) {
+  sweepVideoJobs();
+  const job = videoJobs.get(taskId);
+  if (!job) {
+    return { ok: true, status: "failed", error: `找不到这次视频生成（${taskId}）：本 App 可能重启过，重新发起一次即可` };
+  }
+  if (job.status === "success") return { ok: true, status: "success", files: job.files };
+  if (job.status === "failed") return { ok: true, status: "failed", error: job.error };
+  if (job.downloading) return { ok: true, status: "running" };
+
+  let res;
+  try {
+    res = await fetchTimed(`${GATEWAY_BASE}/v1/videos/${encodeURIComponent(job.magpieId)}`, {
+      headers: { authorization: "Bearer magpie-hanako", "user-agent": "magpie-hana/1", accept: "application/json" },
+    }, VIDEO_POLL_TIMEOUT_MS);
+  } catch (e) {
+    // 查不到不等于失败：网络抽一下就再来，宿主会继续轮询。
+    return { ok: true, status: "running", note: String((e && e.message) || e) };
+  }
+  const raw = await res.text();
+  if (!res.ok) {
+    if (res.status === 404) {
+      job.status = "failed";
+      job.error = upstreamSay(raw, res.status, "magpie 那边找不到这个视频任务");
+      return { ok: true, status: "failed", error: job.error };
+    }
+    return { ok: true, status: "running", note: upstreamSay(raw, res.status, "查询视频状态失败") };
+  }
+  let j = null;
+  try { j = JSON.parse(raw); } catch { return { ok: true, status: "running" }; }
+  const st = videoStateOf(j);
+  if (st === "failed") {
+    job.status = "failed";
+    job.error = String((j && j.error && (j.error.message || j.error)) || (j && j.message) || "magpie 那边这次视频生成失败了").slice(0, 400);
+    return { ok: true, status: "failed", error: job.error };
+  }
+  if (st === "running") {
+    return { ok: true, status: "running", progress: j && (j.progress ?? j.percent) !== undefined ? (j.progress ?? j.percent) : null };
+  }
+
+  // 完成了：先把成品拿到本机，再报成功。
+  job.downloading = true;
+  try {
+    const inlineUrl = String((j && (j.url || (j.video && (j.video.url || j.video.file_url)) || (j.data && j.data.url))) || "");
+    const src = inlineUrl || `${GATEWAY_BASE}/v1/videos/${encodeURIComponent(job.magpieId)}/content`;
+    const r = await fetchTimed(src, { headers: { authorization: "Bearer magpie-hanako", "user-agent": "magpie-hana/1" } }, VIDEO_DOWNLOAD_TIMEOUT_MS);
+    if (!r.ok) throw new Error(`下载成品 HTTP ${r.status}`);
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (!buf.length) throw new Error("下载到的视频是空文件");
+    if (buf.length > VIDEO_MAX_BYTES) throw new Error(`视频太大（${Math.round(buf.length / 1048576)}MB），不落盘`);
+    const ct = r.headers && r.headers.get ? String(r.headers.get("content-type") || "") : "";
+    const ext = /webm/i.test(ct) ? ".webm" : ".mp4";
+    const name = stampName("magpie-video", ext);
+    mkdirSync(job.tmpDir, { recursive: true });
+    mkdirSync(job.outDir, { recursive: true });
+    writeFileSync(join(job.tmpDir, name), buf);
+    renameSync(join(job.tmpDir, name), join(job.outDir, name));
+    job.status = "success";
+    job.files = [name];
+    job.downloading = false;
+    log(`视频完成：${job.model} → ${name}（${(buf.length / 1048576).toFixed(1)}MB）`);
+    return { ok: true, status: "success", files: job.files };
+  } catch (e) {
+    job.downloading = false;
+    job.status = "failed";
+    job.error = `成品下载失败：${String((e && e.message) || e)}`;
+    return { ok: true, status: "failed", error: job.error };
+  }
+}
+
 async function handleInternal(req, res) {
   const path = (req.url || "/").split("?")[0];
 
@@ -2889,6 +3244,49 @@ async function handleInternal(req, res) {
       return sendJson(res, out, out.ok ? 200 : 502);
     } catch (e) {
       return sendJson(res, { ok: false, error: String((e && e.message) || e) }, 502);
+    }
+  }
+
+  // 语音合成：文本进、音频文件出。
+  if (path === "/_hana/speech" && req.method === "POST") {
+    const b = await readJson(req);
+    try {
+      const out = await runSpeech(b);
+      return sendJson(res, out, out.ok ? 200 : 502);
+    } catch (e) {
+      return sendJson(res, { ok: false, error: String((e && e.message) || e) }, 502);
+    }
+  }
+
+  // 转写：本机音频路径进、文本出（multipart 在这里拼，App 进程发不了）。
+  if (path === "/_hana/transcribe" && req.method === "POST") {
+    const b = await readJson(req);
+    try {
+      const out = await runTranscribe(b);
+      return sendJson(res, out, out.ok ? 200 : 502);
+    } catch (e) {
+      return sendJson(res, { ok: false, error: String((e && e.message) || e) }, 502);
+    }
+  }
+
+  // 视频：POST 提交拿 taskId，GET 查进度（完成时在这里下载并落盘）。
+  if (path === "/_hana/video" && req.method === "POST") {
+    const b = await readJson(req);
+    try {
+      const out = await startVideo(b);
+      return sendJson(res, out, out.ok ? 200 : 502);
+    } catch (e) {
+      return sendJson(res, { ok: false, error: String((e && e.message) || e) }, 502);
+    }
+  }
+  if (path === "/_hana/video" && req.method === "GET") {
+    let taskId = "";
+    try { taskId = new URL(req.url || "/", "http://127.0.0.1").searchParams.get("taskId") || ""; } catch { /* 无参数 */ }
+    if (!taskId) return sendJson(res, { ok: false, error: "查视频进度需要 taskId" }, 400);
+    try {
+      return sendJson(res, await pollVideo(taskId));
+    } catch (e) {
+      return sendJson(res, { ok: true, status: "running", note: String((e && e.message) || e) });
     }
   }
 
