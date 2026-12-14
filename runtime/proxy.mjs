@@ -2011,6 +2011,95 @@ const VIEW_CLIENT = `<script id="hana-view-client">
 // 放不下的尾部几项打上 data-hana-over（CSS 隐藏）并显示自己造的「更多」按钮。
 // 为什么不用 magpie 的 .tb-over / .nav-more：那两个类由 phonetabs.js 每帧重算，
 // 任何一次 MutationObserver 回调都会把分配改回固定 5 项。用另一个属性就不会打架。
+// 顶栏有一只滑块（#nav 本身就是 magpie 的 .seg，它的 > .thumb 是那枚会滑走的
+// 高亮块）。开卡片时它经常停在旧位置，点一下页签才归位 —— 原因是它只在换页那一瞬
+// 按当时的按钮宽度算一次，而卡片是每次新起的 iframe：字体还没换上，按钮宽度是
+// fallback 字体给的，等真字体来了、各按钮重新排过，滑块还停在旧的地方。
+// magpie 自己有 thumbRefit 这套重算，但它只给 .segs（复数，分段控件）挂了
+// ResizeObserver，.seg（单数，#nav 用的就是它）不在里面；顶栏那条路只在
+// window resize 时对 .segs 重算一次。于是在字体就绪这个时刻，nav 的滑块没人管。
+//
+// 这里补上这一刀，算法照 magpie 的 thumbTo：位置以 nav 的 padding box 起算，
+// 带缩放比与滚动补偿；宽度取按钮自身的 offsetWidth。只在偏差超过 1px 时动手，
+// 写之前加 .still 关掉过渡，写完强制一次布局再放回 —— 与它自己的 thumbsPut 同款，
+// 免得看见滑块从错位的地方滑过来。正在做 glide 动画时一律让路。
+const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
+(function(){
+  var nav = null, raf = 0, started = false;
+
+  function gliding(th){
+    if (!th.getAnimations) return false;
+    var as = th.getAnimations();
+    for (var i = 0; i < as.length; i++) if (as[i].id === "thumb" && as[i].playState === "running") return true;
+    return false;
+  }
+
+  function place(){
+    if (!nav) nav = document.getElementById("nav");
+    if (!nav) return;
+    var th = nav.querySelector(":scope > .thumb");
+    var on = nav.querySelector(":scope > .on");
+    if (!th || !on) return;
+    if (gliding(th)) return;                      // 正在滑：让它自己滑完
+    var w = on.offsetWidth;
+    if (!w) return;
+    var b = nav.getBoundingClientRect(), r = on.getBoundingClientRect();
+    var s = nav.offsetWidth ? b.width / nav.offsetWidth : 1;
+    var x = Math.round((r.left - b.left) / s - nav.clientLeft + (nav.scrollWidth > nav.clientWidth ? nav.scrollLeft : 0));
+    var y = 0;
+    if (nav.clientHeight > on.offsetHeight + 8)
+      y = Math.round((r.top - b.top) / s - nav.clientTop + (nav.scrollHeight > nav.clientHeight ? nav.scrollTop : 0)) - 2;
+    var cs = getComputedStyle(th);
+    var m = new DOMMatrixReadOnly(cs.transform === "none" ? undefined : cs.transform);
+    var cw = parseFloat(cs.width) || 0;
+    if (Math.abs(m.m41 - x) < 1 && Math.abs(m.m42 - y) < 1 && Math.abs(cw - w) < 1) return;
+    th.classList.add("still");
+    th.style.transform = y ? "translate(" + x + "px, " + y + "px)" : "translateX(" + x + "px)";
+    th.style.width = w + "px";
+    void th.offsetWidth;
+    th.classList.remove("still");
+  }
+
+  function schedule(){
+    if (raf) return;
+    raf = requestAnimationFrame(function(){ raf = 0; place(); });
+  }
+
+  function start(){
+    if (started) return;
+    nav = document.getElementById("nav");
+    if (!nav) return;
+    started = true;
+    window.addEventListener("resize", schedule);
+    // 字体换上、图标与本地化文案都落地之后，各按钮的宽度才定下来
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule).catch(function(){});
+    if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener("loadingdone", schedule);
+    window.addEventListener("load", schedule);
+    [200, 700, 1500, 3000, 6000].forEach(function(d){ setTimeout(schedule, d); });
+    // 换页：等它自己滑完再对一次表；滑到一半时 place() 会让路
+    if (window.MutationObserver) {
+      try {
+        new MutationObserver(function(recs){
+          for (var i = 0; i < recs.length; i++) {
+            var t = recs[i].target;
+            if (t && t.classList && t.classList.contains("on")) {
+              setTimeout(schedule, 300);
+              setTimeout(schedule, 900);
+              return;
+            }
+          }
+        }).observe(nav, { subtree: true, attributes: true, attributeFilter: ["class"] });
+      } catch (e) {}
+    }
+  }
+
+  if (document.readyState !== "loading") start();
+  else document.addEventListener("DOMContentLoaded", start);
+  setTimeout(start, 400);
+  setTimeout(start, 1500);
+})();
+</script>`;
+
 const NAV_FIT_CLIENT = `<script id="hana-nav-fit">
 (function(){
   var nav = null, more = null, menu = null, inited = false;
@@ -2177,7 +2266,7 @@ function inject(html, vars) {
   }
 
   // ② 主题与隐藏规则放到 head 末尾（app.css 之后）
-  const tail = themeBlock() + adaptBlock() + hiddenBlock() + selectBlock() + focusBlock() + importBlock() + THEME_CLIENT + SELECT_CLIENT + IMPORT_CLIENT + VIEW_CLIENT + NAV_FIT_CLIENT;
+  const tail = themeBlock() + adaptBlock() + hiddenBlock() + selectBlock() + focusBlock() + importBlock() + THEME_CLIENT + SELECT_CLIENT + IMPORT_CLIENT + VIEW_CLIENT + NAV_THUMB_CLIENT + NAV_FIT_CLIENT;
   if (/<\/head>/i.test(out)) out = out.replace(/<\/head>/i, tail + "</head>");
   else out += tail;
   state.rewrites += 1;
