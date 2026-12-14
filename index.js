@@ -192,6 +192,11 @@ export default defineApp(async (sdk) => {
   //   download   以上都没有，交给代理进程去官方分发站取（取之前代理还会再找一次本机）
   // 为什么不在这里下：AppHost 的出站白名单只列了 127.0.0.1 / GitHub，
   // 而且 sdk.network 的响应上限是 8MB；代理进程是 network: external，不受这两条约束。
+  // 判定顺序（2026-12-14 调整）：
+  //   configured（你手填的） > discovered（自动发现的本机 magpie） > bin（App 自己那份）
+  //   > vendor（手工投放） > download
+  // 为什么把显式选择放到 bin 前面：以前 bin 一到就先返回，用户在设置页填了路径也不生效，
+  // 点了「找本机的」也切不过去。
   function resolveExe() {
     if (!PLATFORM) {
       const e = new Error(platformError
@@ -199,7 +204,6 @@ export default defineApp(async (sdk) => {
       e.code = "unsupported-platform";
       throw e;
     }
-    if (existsSync(exePath)) return { path: exePath, source: "bin" };
 
     const override = String(state.exeOverride || "").trim();
     if (override) {
@@ -214,12 +218,15 @@ export default defineApp(async (sdk) => {
       return { path: override, source: "configured" };
     }
 
-    // 自动发现的本机 magpie（用户没指定、bin 里也没有时才看它）。
+    // 自动发现的本机 magpie（用户没叫停时才看）。
     const found = readDiscovered();
     if (found) {
       log(`用本机已有的 magpie：${found.path}${found.version ? `（${found.version}）` : ""}`);
       return { path: found.path, source: "discovered", version: found.version };
     }
+
+    // App 数据目录里那份（首次运行时取到、之后由 magpie 自己更新的）。
+    if (existsSync(exePath)) return { path: exePath, source: "bin" };
 
     // 手工投放点用上游的资产名：Windows 是 magpie-windows-amd64.exe，
     // macOS/Linux 是 magpie-cli-<os>-<arch>（见 runtime/platform.mjs）。
@@ -905,6 +912,30 @@ export default defineApp(async (sdk) => {
           const body = await c.req.json().catch(() => ({}));
           return c.json(await actSetDiscovered({ ignore: body.ignore }));
         } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 400); }
+      });
+
+      // 手动触发一次「找本机装没装 magpie」。找到就解掉之前的叫停、清掉手填路径，
+      // 并重启一次 runtime（下次 resolveExe 会选到 discovered）。没找到就回 found:null。
+      app.post("/magpie-hana/discover", async (c) => {
+        try {
+          if (!state.proxyPort) await ensureStarted();
+          const r = await proxyJson("/_hana/discover", { method: "POST", body: "{}" });
+          const found = r && r.found ? r.found : null;
+          if (!found) return c.json({ ok: true, found: null });
+          const prevSource = state.exeSource;
+          const prevPath = state.discoveredPath;
+          state.ignoreDiscovered = false;
+          state.exeOverride = "";
+          state.discoveredPath = found.path;
+          state.discoveredVersion = found.version || "";
+          saveUi();
+          const willRestart = prevSource !== "discovered" || prevPath !== found.path;
+          if (willRestart) {
+            await stopRuntime();
+            fire(ensureStarted());
+          }
+          return c.json({ ok: true, found, restarted: willRestart });
+        } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 500); }
       });
 
       app.get("/magpie-hana/theme", (c) => c.json({

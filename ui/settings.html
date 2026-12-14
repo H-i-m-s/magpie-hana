@@ -261,12 +261,12 @@
       </div>
     </div>
     <div class="kv" id="exeKv">正在读取…</div>
-    <div class="row" id="discoveredRow" hidden>
+    <div class="row" id="discoveredRow">
       <div class="who">
         <div class="name">本机已装的 magpie</div>
-        <div class="desc" id="discoveredDesc">正在看本机装没装 magpie…</div>
+        <div class="desc" id="discoveredDesc">想改用本机已装的 magpie？点右边找一次。</div>
       </div>
-      <button class="s-btn" id="discoveredToggle" type="button">改回自己取</button>
+      <button class="s-btn" id="discoveredToggle" type="button" data-mode="discover">找本机的 magpie</button>
     </div>
     <div class="row">
       <div class="who">
@@ -844,34 +844,57 @@
 
     function syncDiscovered(st) {
       const e = (st && st.exe) || {};
-      if (e.ignoreDiscovered) {
-        discRow.hidden = false;
-        discDesc.textContent = '你选了不用本机那份 magpie。本 App 会自己取一份放进数据目录。';
-        discBtn.textContent = '重新用本机的';
-        discBtn.dataset.ignore = 'false';
-      } else if (e.source === 'discovered' || e.hasDiscovered) {
-        discRow.hidden = false;
-        discDesc.textContent = '在你电脑上发现了一份已装的 magpie，这次用它，没有重新下载。';
+      if (e.source === 'discovered') {
+        discDesc.textContent = '正在用你电脑上已装的那份 magpie' + (e.path ? '（' + e.path + '）' : '') + '。';
         discBtn.textContent = '改回自己取';
-        discBtn.dataset.ignore = 'true';
+        discBtn.dataset.mode = 'ignore';
+      } else if (e.ignoreDiscovered) {
+        discDesc.textContent = '你选了不用本机那份 magpie，正在用本 App 自己那份。';
+        discBtn.textContent = '找本机的 magpie';
+        discBtn.dataset.mode = 'discover';
       } else {
-        discRow.hidden = true;
+        discDesc.textContent = '想改用本机已装的 magpie？点右边找一次。';
+        discBtn.textContent = '找本机的 magpie';
+        discBtn.dataset.mode = 'discover';
       }
     }
 
     discBtn.addEventListener('click', async () => {
-      const ignore = discBtn.dataset.ignore === 'true';
+      if (discBtn.dataset.mode === 'ignore') {
+        try {
+          const r = await api(`${ROUTE}/exe-discovered`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ignore: true }),
+          });
+          if (r && r.ok === false) throw new Error(r.error || '服务端没接受这次改动');
+          setExeNote('已保存', 'ok', true);
+          void refresh();
+        } catch (e) {
+          setExeNote('保存失败：' + ((e && e.message) || e), 'err');
+        }
+        return;
+      }
+      // 找本机的：宿主探测一次（进程 / PATH / 常见位置），找到就自动切过去。
+      discBtn.disabled = true;
+      setExeNote('正在找本机的 magpie…', 'ok');
       try {
-        const r = await api(`${ROUTE}/exe-discovered`, {
+        const r = await api(`${ROUTE}/discover`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ignore }),
+          body: '{}',
         });
-        if (r && r.ok === false) throw new Error(r.error || '服务端没接受这次改动');
-        setExeNote('已保存', 'ok', true);
-        void refresh();
+        if (r && r.ok === false) throw new Error(r.error || '查找失败');
+        if (!r.found) {
+          setExeNote('没找到本机的 magpie', 'err');
+          return;
+        }
+        setExeNote('已找到，正在切换…', 'ok');
+        setTimeout(() => void refresh(), 1500);
       } catch (e) {
-        setExeNote('保存失败：' + ((e && e.message) || e), 'err');
+        setExeNote('查找失败：' + ((e && e.message) || e), 'err');
+      } finally {
+        discBtn.disabled = false;
       }
     });
 

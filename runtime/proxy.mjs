@@ -2935,6 +2935,25 @@ async function handleInternal(req, res) {
     }
   }
 
+  // 手动触发一次「找本机装没装 magpie」。App 的设置页那个按钮走这里。
+  // 找到就写 discovered.json 并告诉 App（它自己决定要不要重启切过去）。
+  if (path === "/_hana/discover" && req.method === "POST") {
+    try {
+      const found = await discoverMagpie({ env: realUserEnv() || process.env, platform: process.platform, log });
+      if (found) {
+        state.discovered = found;
+        saveDiscovered(found);
+        log(`手动查找：找到本机已有的 magpie ${found.path}（${found.version}）`);
+      } else {
+        log("手动查找：本机没找到 magpie");
+      }
+      sendJson(res, { ok: true, found: found || null });
+    } catch (e) {
+      sendJson(res, { ok: false, found: null, error: msgo(e) }, 500);
+    }
+    return true;
+  }
+
   if (path === "/_hana/status") {
     sendJson(res, {
       ok: true, phase: state.phase, port: state.listenPort,
