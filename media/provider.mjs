@@ -53,6 +53,9 @@ const SPEECH_TIMEOUT_MS = 180_000;
 const TRANSCRIBE_TIMEOUT_MS = 300_000;
 const JOB_TTL_MS = 60 * 60 * 1000;
 const MAX_REFS = 4;
+// magpie 不对外声明音色目录，又不能让界面上的音色下拉是空的（空就选不下去）。
+// 给一个占位项，提交时把它当成「不指定」——不把占位 id 发给 magpie，用它自己的默认音色。
+const DEFAULT_VOICE_ID = "__magpie_default__";
 
 const jobs = new Map();               // taskId -> { status, files, failReason, createdAt }
 
@@ -189,9 +192,24 @@ export function createMagpieMediaProvider({ fetchImpl, proxyBase, log = () => {}
       inputs: ["text"],
       outputs: ["audio"],
       supportsAsync: true,
-      // 音色列表 magpie 不对外声明，只能不传 voice 用厂商默认音色。
-      // 这里如实留空，界面就不会给出一个点不动的下拉框。
-      voices: [],
+      // 音色：magpie 没有音色目录，这里只给一个「厂商默认音色」占位。
+      // 界面拿它当默认值就不会卡在「必须选一个音色」那一步。
+      voices: [{ id: DEFAULT_VOICE_ID, displayName: "厂商默认音色" }],
+      defaultVoiceId: DEFAULT_VOICE_ID,
+      // 模式：界面的参数表单是按 modes 建的，没有 modes 就没有表单。
+      // magpie 这条通道固定回 wav，所以格式只留 wav；speed 不透传（网关不保证认）。
+      modes: [{
+        id: "text2speech",
+        label: "文本转语音",
+        parameterSchema: {
+          type: "object",
+          properties: {
+            voice: { type: "string" },
+            format: { type: "string", enum: ["wav"], default: "wav" },
+          },
+        },
+        defaults: { format: "wav" },
+      }],
     }));
   }
 
@@ -486,7 +504,8 @@ export function createMagpieMediaProvider({ fetchImpl, proxyBase, log = () => {}
       const speed = params.speed;
 
       const body = { model, text };
-      if (voice) body.voice = voice;
+      // 占位音色不往网关发：发了会被当成一个不存在的音色 id。
+      if (voice && voice !== DEFAULT_VOICE_ID) body.voice = voice;
       if (speed !== "" && speed !== null && speed !== undefined) body.speed = speed;
 
       const taskId = newTaskId("speech");
