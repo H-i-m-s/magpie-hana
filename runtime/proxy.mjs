@@ -2029,12 +2029,13 @@ const VIEW_CLIENT = `<script id="hana-view-client">
 //
 // 光对表不够：字体与本地化文案是分批到的，按钮每重排一次就拉一次滑块，
 // 看得见的就是“抽几下才归位”。所以首屏先把它藏住（CSS 里 data-navthumb="wait"），
-// 这期间不停对表，位置连着两次不变、字体也齐了才淡入 —— 下面那段 converge。
-// 之后只有窗口尺寸变化与切页才再对表，不再自行蹦哒。
+// 等它能在页面上算出位置、也摆正了，立刻放出来 —— 不再等任何“稳定窗口”。
+//
+// 代价是字体若在之后才到，会错一次；所以刚露出的这一秒半里每 150ms 偷偷对一次表，
+// 偏了就直接摆正（瞬间到位，不走过渡）。之后只剩窗口尺寸变化与切页才对表。
 const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
 (function(){
-  var nav = null, waiting = true, fontsReady = false, started = false;
-  var stableSig = "", stableN = 0, timer = 0;
+  var nav = null, waiting = true, started = false, timer = 0, watching = 0;
 
   function gliding(th){
     if (!th.getAnimations) return false;
@@ -2076,15 +2077,17 @@ const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
     return true;
   }
 
-  // 首屏：藏着的这段时间里一直对表，位置连着两次不变且字体已齐才露出来
+  // 首屏：每 40ms 看一眼，滑块一能在页面上定位就摆正并放出来
   function converge(){
     if (!waiting) return;
     var p = compute();
-    if (p && apply(p)) {
-      if (p.sig === stableSig) stableN++; else { stableSig = p.sig; stableN = 0; }
-      if (fontsReady && stableN >= 2) { reveal(); return; }
+    if (p) {
+      apply(p);       // 它正在滑就让它滑完，动画终点本来就是对的
+      reveal();
+      watch();
+      return;
     }
-    timer = setTimeout(converge, 120);
+    timer = setTimeout(converge, 40);
   }
 
   function reveal(){
@@ -2094,7 +2097,17 @@ const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
     document.documentElement.removeAttribute("data-navthumb");
   }
 
-  // 露出来之后：只在大窗口变化与换页时对表
+  // 露出后的一秒半：字体后到、图标落地都可能再动一次，这里静静接住
+  function watch(){
+    var n = 0;
+    (function tick(){
+      if (n++ > 10) return;
+      apply(compute());
+      watching = setTimeout(tick, 150);
+    })();
+  }
+
+  // 只在大窗口变化与换页时对表
   function settle(){
     if (waiting) return;
     apply(compute());
@@ -2105,9 +2118,6 @@ const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
     nav = document.getElementById("nav");
     if (!nav) return;
     started = true;
-    if (document.fonts && document.fonts.ready)
-      document.fonts.ready.then(function(){ fontsReady = true; }).catch(function(){ fontsReady = true; });
-    setTimeout(function(){ fontsReady = true; }, 2500);
     converge();
     window.addEventListener("resize", settle);
     window.addEventListener("load", settle);
@@ -2131,9 +2141,9 @@ const NAV_THUMB_CLIENT = `<script id="hana-nav-thumb">
   document.documentElement.setAttribute("data-navthumb", "wait");
   if (document.readyState !== "loading") start();
   else document.addEventListener("DOMContentLoaded", start);
-  setTimeout(start, 300);
-  setTimeout(start, 1200);
-  setTimeout(reveal, 5000);          // 兜底：再怎么慢也不能一直没有高亮
+  setTimeout(start, 120);
+  setTimeout(start, 600);
+  setTimeout(reveal, 2500);          // 兜底：再怎么慢也不能一直没有高亮
 })();
 </script>`;
 
