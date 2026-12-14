@@ -263,11 +263,11 @@
     <div class="row">
       <div class="who">
         <div class="name">用本机已有的 magpie</div>
-        <div class="desc">留空 = 用本 App 数据目录里那份。填了但文件不存在会直接报错，不会悄悄退回默认。下次启动生效。</div>
+        <div class="desc">留空 = 用本 App 数据目录里那份。改完自动保存：回车或点到别处就写进去，「浏览」用系统文件选择框挑一份。填了但文件不存在会直接报错，不会悄悄退回默认。下次启动生效。</div>
       </div>
       <div class="feat__right">
         <input class="s-num" id="exeInput" type="text" autocomplete="off" spellcheck="false" aria-label="magpie 的 exe 路径" placeholder="C:\Users\你\magpie-windows-amd64.exe">
-        <button class="s-btn" id="exeSaveBtn" type="button">保存</button>
+        <button class="s-btn" id="exePickBtn" type="button">浏览</button>
       </div>
     </div>
   </div>
@@ -780,6 +780,9 @@
     const exeInput = document.getElementById('exeInput');
     const exeSaveNote = document.getElementById('exeSave');
     let exeInputReady = false;
+    // 最后写成功的那份路径：输入框失焦与回车都走同一个口，靠它去重
+    // （每次点别处都发一遍 POST，只是把同一个值再写一次，纯噪音）。
+    let savedPath = '';
 
     const EXE_SOURCE_LABEL = {
       bin: '数据目录里那份（本 App 自己的）',
@@ -809,7 +812,12 @@
       if (!st) return;
       const e = st.exe || {};
       // 输入框里可能正打着字：只在她没动过时写回，不抢焦点。
-      if (!exeInputReady) { exeInput.value = e.override || ''; exeInputReady = true; }
+      if (!exeInputReady) {
+        const cur = e.override || '';
+        exeInput.value = cur;
+        savedPath = cur;
+        exeInputReady = true;
+      }
       exeKv.textContent = exeText(st);
     }
 
@@ -825,19 +833,54 @@
       if (text && fade) setTimeout(() => { exeSaveNote.classList.remove('is-on'); }, 2000);
     }
 
-    document.getElementById('exeSaveBtn').addEventListener('click', async () => {
+    // 写路径。空串 = 改回默认。
+    async function saveExe(path) {
+      const raw = String(path || '').trim();
+      if (raw === savedPath) return true;
       try {
         const r = await api(`${ROUTE}/exe`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: exeInput.value.trim() }),
+          body: JSON.stringify({ path: raw }),
         });
         if (r && r.ok === false) throw new Error(r.error || '服务端没接受这次改动');
-        setExeNote('已保存', 'ok', true);
+        savedPath = raw;
         exeInputReady = false;   // 下一轮 refresh 用服务端那一份对齐
+        setExeNote('已保存', 'ok', true);
         void refresh();
+        return true;
       } catch (e) {
+        // 失败不抹掉她刚填的那份：错误摆旁边，值留着让她改。
         setExeNote('保存失败：' + ((e && e.message) || e), 'err');
+        return false;
+      }
+    }
+
+    // 自动保存：回车即提交（失焦也会提醒一下）；点到别处则当她已经填完。
+    // 不另加「保存」按钮 —— 一个输入框两种提交方式已经够多了。
+    exeInput.addEventListener('blur', () => { void saveExe(exeInput.value); });
+    exeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); exeInput.blur(); }
+    });
+
+    // 「浏览」：宿主给系统文件选择框，选完拿到的是真实完整路径
+    // （hana.resources.pick 返回 { resources: [{ kind: "local-file", path }] }）。
+    // 它归在 app/resources.read 那条授权下；没授权就得报错。
+    document.getElementById('exePickBtn').addEventListener('click', async () => {
+      const res = hana && hana.resources;
+      if (!res || typeof res.pick !== 'function') {
+        setExeNote('这个宿主版本没有文件选择，请直接填路径', 'err');
+        return;
+      }
+      try {
+        const picked = await res.pick({ mode: 'file' });
+        const first = picked && Array.isArray(picked.resources) ? picked.resources[0] : null;
+        const path = first && typeof first.path === 'string' ? first.path : '';
+        if (!path) return;                       // 用户取消了
+        exeInput.value = path;
+        await saveExe(path);
+      } catch (e) {
+        setExeNote('打开文件选择失败：' + ((e && e.message) || e), 'err');
       }
     });
 

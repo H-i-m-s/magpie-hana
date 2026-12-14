@@ -26,6 +26,7 @@ magpie 是个很好用的东西：一个界面统一管住机器上所有 AI age
 | `app/runtime.local-machine` | 以本机用户权限运行它 |
 | `app/runtime.network` | 它要连外网调模型，也要监听本地端口 |
 | `app/tools.expose-to-model` | 让 Agent 能调用 `magpie` 工具 |
+| `app/resources.read` | 设置页的「浏览」用系统文件选择框挑一份本机 magpie（只用来取路径） |
 
 ## 它放在哪、会不会动我的东西
 

@@ -27,7 +27,8 @@
     "app/runtime.local-machine",
     "app/runtime.network",
     "app/tools.expose-to-model",
-    "app/media.provide"
+    "app/media.provide",
+    "app/resources.read"
   ],
   "ui": {
     "csp": {
