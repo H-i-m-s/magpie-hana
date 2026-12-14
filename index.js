@@ -1,8 +1,10 @@
 // index.js — magpie-hana v2 App 入口
 // ─────────────────────────────────────────────────────────────────────────────
 // 职责：
-//   1. exe 播种：vendor/magpie-windows-amd64.exe -> app-data/bin/magpie.exe
-//      （只在缺失时播种；已存在绝不覆盖 —— 否则会造成降级事故，见 doc/接手文档.md §6）
+//   1. 本体就位：app-data/bin/magpie.exe 不存在时才去取，取法按序为
+//      「用户指定的路径 → vendor/ 里手工投放的那份 → 从官方分发站下载」。
+//      已存在时绝不覆盖（否则会造成降级事故，见 doc/接手文档.md §6），
+//      下载本身落在代理进程里（它有 external 网络，且不受宿主出站白名单约束）。
 //   2. 托管 + 反代：拉起 runtime/proxy.mjs（local-machine），由它 spawn magpie web
 //      —— 代理与 magpie 同在一个 job object，Hana 一停整体回收
 //   3. 主题：订阅宿主主题 -> 映射成 magpie 的 CSS 变量 -> 推给代理注入
@@ -29,11 +31,15 @@ const APP_ID = "magpie-hana";
 const APP_VERSION = "0.5.2";
 
 const PROXY_ENTRY = "runtime/proxy.mjs";
+// vendor/ 只剩一个「手工投放点」：包内不再带二进制（2026-12-13 起），
+// 用户离线部署时把 magpie-windows-amd64.exe 放到这里，启动时会复制进 bin/。
 const VENDOR_EXE = "vendor/magpie-windows-amd64.exe";
 // 与 manifest 里 contributes.cards[].service.id 一致：宿主据此把卡片挂到本服务
 const SERVICE_ID = "magpie-ui";
 
 const READY_MAX_MS = 90_000;
+// 取本体期间的续期：只要进度还在涨，就按这个额度一直续，不拿就绪预算卡它。
+const PROVISION_KEEPALIVE_MS = 40_000;
 const READY_POLL_MS = 400;
 const RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 60_000];
 
@@ -108,6 +114,9 @@ export default defineApp(async (sdk) => {
     themeChoice: "auto",     // 主题：auto（跟随 Hana）| 具体主题名
     hidden: ["library", "sessions"],
     view: "",                // 上次停在 magpie 的哪一页（由代理落盘，见 runtime/proxy.mjs）
+    exeSource: "",           // bin | configured | vendor | download（最近一次解析结果）
+    exeOverride: "",         // 用户在设置页指定的 exe 路径（空 = 没指定）
+    provision: null,         // 代理报上来的取本体进度（只转给界面看）
     seeding: null,
     mediaOk: null,           // 生图供应商注册结果（null = 还没跑）
     mediaProvider: "",
@@ -117,6 +126,7 @@ export default defineApp(async (sdk) => {
     const ui = readUi();
     state.hidden = ui.hidden;
     state.themeChoice = ui.theme;
+    state.exeOverride = ui.exePath;
     state.view = readSavedView();
   }
 
@@ -127,27 +137,55 @@ export default defineApp(async (sdk) => {
         return {
           hidden: Array.isArray(j.hidden) ? j.hidden : ["library", "sessions"],
           theme: typeof j.theme === "string" && j.theme ? j.theme : "auto",
+          exePath: typeof j.exePath === "string" ? j.exePath : "",
         };
       }
     } catch { /* 忽略 */ }
-    return { hidden: ["library", "sessions"], theme: "auto" };
+    return { hidden: ["library", "sessions"], theme: "auto", exePath: "" };
   }
 
   function saveUi() {
     try {
-      writeFileSync(uiFile, JSON.stringify({ hidden: state.hidden, theme: state.themeChoice }, null, 2), "utf8");
+      writeFileSync(uiFile, JSON.stringify({
+        hidden: state.hidden, theme: state.themeChoice,
+        // 空串不落盘：没有指定就是没有，别给下一版留一个「空路径」的尾巴。
+        ...(state.exeOverride ? { exePath: state.exeOverride } : {}),
+      }, null, 2), "utf8");
     } catch (e) { warn(`保存 ui.json 失败：${msgOf(e)}`); }
   }
 
-  // ── exe 播种（绝不在已存在时覆盖，见 doc §6）────────────────────────────
-  function seedExe() {
-    if (existsSync(exePath)) return { seeded: false, path: exePath, size: statSync(exePath).size };
-    const vendor = join(appRoot, VENDOR_EXE);
-    if (!existsSync(vendor)) {
-      throw new Error(
-        `内置的 magpie 可执行文件缺失：${VENDOR_EXE}。` +
-        `请重新安装本 App，或把 magpie-windows-amd64.exe 放到 App 目录的 vendor/ 下。`);
+  // ── 本体就位（绝不在已存在时覆盖，见 doc §6）────────────────────────────
+  // 返回 { path, source }。source 取值：
+  //   bin        已经在 app-data/bin 里（绝大多数情况，什么都不做）
+  //   configured 用户在设置页指了一个本机 magpie
+  //   vendor     用户手工把 exe 放进了 vendor/（离线部署兜底）
+  //   download   以上都没有，交给代理进程去官方分发站取
+  // 为什么不在这里下：AppHost 的出站白名单只列了 127.0.0.1 / GitHub，
+  // 而且 sdk.network 的响应上限是 8MB；代理进程是 network: external，不受这两条约束。
+  function resolveExe() {
+    if (existsSync(exePath)) return { path: exePath, source: "bin" };
+
+    const override = String(state.exeOverride || "").trim();
+    if (override) {
+      // 指定了就只认它。静默回退会让人以为自己的设置生效了，
+      // 而实际跑的是另一份——出问题时根本对不上账。
+      if (!existsSync(override)) {
+        const e = new Error(`你指定的 magpie 路径不存在：${override}。请到设置页改回默认或换一个。`);
+        e.code = "bad-exe-path";   // 配置错，不是环境抖动：别拿重试退避去浪费她一分钟
+        throw e;
+      }
+      log(`用你指定的 magpie：${override}`);
+      return { path: override, source: "configured" };
     }
+
+    const vendor = join(appRoot, VENDOR_EXE);
+    if (existsSync(vendor)) return { path: copyVendorExe(vendor), source: "vendor" };
+
+    return { path: exePath, source: "download" };
+  }
+
+  // 把手工投放的那份搬进 bin/，返回落点。
+  function copyVendorExe(vendor) {
     mkdirSync(binDir, { recursive: true });
     // 先拷到临时名，再落定；全程不碰已存在的目标。
     // 临时名刻意避开 ".new"："magpie.exe.new" 是 magpie 自己的待安装包
@@ -158,13 +196,12 @@ export default defineApp(async (sdk) => {
     copyFileSync(vendor, tmp);
     if (existsSync(exePath)) {  // 并发播种：别人先落了，放弃自己的那份
       try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
-      return { seeded: false, path: exePath, size: statSync(exePath).size };
+      return exePath;
     }
     copyFileSync(tmp, exePath);
     try { rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
-    const size = statSync(exePath).size;
-    log(`已从 vendor 播种 exe：${exePath}（${size} 字节）`);
-    return { seeded: true, path: exePath, size };
+    log(`已从 vendor 播种 exe：${exePath}（${statSync(exePath).size} 字节）`);
+    return exePath;
   }
 
   // ── 代理 HTTP 调用（本进程 <-> proxy.mjs）─────────────────────────────────
@@ -212,14 +249,17 @@ export default defineApp(async (sdk) => {
     // 不自己预检能力：授权与否由 runtime.start 报错，那才是权威的。
 
     await releaseStaleRuntime();
-    seedExe();
+    // 本体就位（已存在就什么也不做）。没有任何一份时走 download：
+    // 不在这里抛错，把取本体这件事交给代理——它才有不限大小的外网。
+    const resolved = resolveExe();
+    state.exeSource = resolved.source;
     mkdirSync(magpieDataDir, { recursive: true });
 
     const port = pickProxyPort(reusePort);
     const lastView = state.view || readSavedView();
     const readyMarker = "MAGPIE_HANA_READY:" + randomBytes(16).toString("base64url");
 
-    log(`启动受管 runtime（attempt ${attempt}，代理端口 ${port}${reusePort ? "，延用上次的" : ""}）`);
+    log(`启动受管 runtime（attempt ${attempt}，代理端口 ${port}${reusePort ? "，延用上次的" : ""}，本体来源 ${resolved.source}）`);
     let rt;
     try {
       rt = await sdk.runtime.start({
@@ -229,13 +269,15 @@ export default defineApp(async (sdk) => {
         network: "external",
         cwd: dataDir,
         args: [
-          `--exe=${exePath}`,
+          `--exe=${resolved.path}`,
           `--cwd=${binDir}`,
           `--port=${port}`,
           `--marker=${readyMarker}`,
           `--hidden=${state.hidden.join(",")}`,
           `--theme=${state.themeChoice || "auto"}`,
           `--view=${lastView}`,
+          // 没有本体时让代理自己取：它会先报 provisioning，取完再 spawn。
+          ...(resolved.source === "download" ? ["--provision=1"] : []),
         ],
         service: { id: SERVICE_ID, port, readyMarker },
       });
@@ -251,7 +293,7 @@ export default defineApp(async (sdk) => {
     state.proxyPort = port;
 
     // 等代理就绪 + 上游 magpie 就绪
-    const deadline = Date.now() + READY_MAX_MS;
+    let deadline = Date.now() + READY_MAX_MS;
     let lastProbeErr = null;
     let tick = 0;
     while (Date.now() < deadline) {
@@ -271,6 +313,7 @@ export default defineApp(async (sdk) => {
         const st = await proxyJson("/_hana/status");
         state.upstreamPort = st.upstreamPort || 0;
         state.magpiePid = st.magpiePid || null;
+        state.provision = st.provision || null;
         if (st.phase === "ready" && state.upstreamPort) {
           state.phase = "ready";
           state.lastError = null;
@@ -280,13 +323,22 @@ export default defineApp(async (sdk) => {
           return;
         }
         if (st.phase === "error") {
-          throw new Error(st.error || "magpie 启动失败");
+          // 取本体失败是致命错误，不能当成「代理还没起来」继续空等：
+          // 就绪预算再长也不会让一次校验失败自己变好。
+          throw new Error(String(st.error || "magpie 启动失败"));
+        }
+        // 正在取本体：进度还在走就把预算续上（107MB 要几十秒到几分钟）。
+        if (st.phase === "provisioning") {
+          deadline = Date.now() + PROVISION_KEEPALIVE_MS;
+          lastProbeErr = null;
+          await sleep(READY_POLL_MS * 2);
+          continue;
         }
         lastProbeErr = null;
       } catch (e) {
         const m = msgOf(e);
-        // 上游自己的错误（magpie 崩了）就直接放弃，不要空等
-        if (/magpie 启动失败|magpie 退出|spawn 失败|可执行文件不存在/.test(m)) throw e;
+        // 上游自己的错误（magpie 崩了、取本体失败）就直接放弃，不要空等
+        if (/magpie 启动失败|magpie 退出|spawn 失败|可执行文件不存在|取本体/.test(m)) throw e;
         if (e && (e.code === "port-busy" || e.code === "proxy-exited")) throw e;
         lastProbeErr = m;  // 代理还没起来，继续等
       }
@@ -382,6 +434,8 @@ export default defineApp(async (sdk) => {
           state.lastError = msgOf(e);
           err(`启动失败（第 ${i + 1} 次）：${state.lastError}`);
           reusePort = false;   // 反正接下来一定换端口
+          // 路径指错了就是错了，重试四次也只是把同一个错误重复四遍。
+          if (e && e.code === "bad-exe-path") { state.phase = "error"; throw e; }
           if (e && e.code === "port-busy" && portBusyLeft > 0) {
             portBusyLeft -= 1;
             log(`上次那个端口被占了，换个端口重试（这一趟会是新的源，magpie 自己的记忆这一轮读不回来）`);
@@ -463,6 +517,7 @@ export default defineApp(async (sdk) => {
       `只读缓存：${proxy?.cache ? `${proxy.cache.entries} 条在缓 / 命中 ${proxy.cache.hit}，过期回源 ${proxy.cache.stale}（后台刷新 ${proxy.cache.refresh}），因写入作废 ${proxy.cache.cleared} 次，首次回源 ${proxy.cache.miss}` : "—"}`,
       `magpie 进程：${state.magpiePid || proxy?.magpiePid || "—"}`,
       `隐藏的功能：${state.hidden.join(", ") || "（无）"}`,
+      `magpie 本体：${exeSourceLabel()}`,
       `记住的页面：${proxy?.view || readSavedView() || "（还没记过）"}`,
     ];
     if (state.lastError) lines.push(`最近错误：${state.lastError}`);
@@ -520,6 +575,43 @@ export default defineApp(async (sdk) => {
       return { text: `已隐藏：${state.hidden.join(", ") || "（无）"}`, data: { hidden: state.hidden } };
     }
     return { text: `当前隐藏：${state.hidden.join(", ") || "（无）"}`, data: { hidden: state.hidden } };
+  }
+
+  // 本体来源：指定本机已有的 magpie，或改回默认（传空串）。
+  // 只改记录，不自动重启：指定一份正被别的 magpie 占着的 exe 时重启会失败，
+  // 那一步该由用户自己按「启动」来承担，不藏在保存动作里。
+  async function actSetExe(args) {
+    const raw = typeof args.path === "string" ? args.path.trim() : "";
+    if (raw) {
+      if (!existsSync(raw)) throw new Error(`这个路径不存在：${raw}`);
+      if (!/\.exe$/i.test(raw)) throw new Error(`要的是 magpie 的 exe 文件：${raw}`);
+    }
+    state.exeOverride = raw;
+    saveUi();
+    return {
+      text: raw
+        ? `已改用你指定的 magpie：${raw}（下次启动生效）`
+        : "已改回默认：用本 App 数据目录里的那份",
+      data: { exePath: raw, source: state.exeSource },
+    };
+  }
+
+  // 本体从哪来，一句话说清（工具与设置页共用）。
+  function exeSourceLabel() {
+    switch (state.exeSource) {
+      case "configured": return `你指定的 ${state.exeOverride}`;
+      case "vendor": return "vendor/ 里投放的那份（已复制进数据目录）";
+      case "download": {
+        const p = state.provision;
+        if (p && p.active && p.total > 0) {
+          return `正在获取：${(p.got / 1048576).toFixed(1)} / ${(p.total / 1048576).toFixed(1)} MB`;
+        }
+        if (p && p.phase === "done") return "首次运行时获取的（已在数据目录）";
+        return "正在获取（首次运行）";
+      }
+      case "bin": return "数据目录里的那份";
+      default: return "—";
+    }
   }
 
   // 主题：auto = 跟随 Hana 当前主题；否则用指定的命名主题（青夜/暖纸/…）。
@@ -682,6 +774,14 @@ export default defineApp(async (sdk) => {
               mirror: !!plug.mirror, count: (plug.plugins || []).length,
             } : null,
             media: { ok: state.mediaOk, providerId: state.mediaProvider, error: state.mediaError },
+            // 本体来源与取本体进度：设置页、卡片等待页都看这一份。
+            // path 报的是实际要跑的那一个（指定了就是指定的那个）。
+            exe: {
+              source: state.exeSource || "",
+              path: state.exeSource === "configured" ? state.exeOverride : exePath,
+              override: state.exeOverride,
+            },
+            provision: state.provision || null,
           });
         } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 500); }
       });
@@ -708,6 +808,14 @@ export default defineApp(async (sdk) => {
           const body = await c.req.json().catch(() => ({}));
           return c.json(await actTheme({ theme: body.theme }));
         } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 500); }
+      });
+
+      // 本体来源：path 空串 = 改回默认（数据目录里那份）。
+      app.post("/magpie-hana/exe", async (c) => {
+        try {
+          const body = await c.req.json().catch(() => ({}));
+          return c.json(await actSetExe({ path: body.path }));
+        } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 400); }
       });
 
       app.get("/magpie-hana/theme", (c) => c.json({

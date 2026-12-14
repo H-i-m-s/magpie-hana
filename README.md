@@ -8,7 +8,7 @@ magpie 是个很好用的东西：一个界面统一管住机器上所有 AI age
 
 这个 App 把 magpie 变成 Hana 的一部分：
 
-- **exe 随包携带**，装完即用，不用去下载、不用记得它在哪
+- **本体不自带**：首次运行从官方分发站取一份最新版（约 110 MB，校验 sha256），装完即用，不用去下载、不用记得它在哪。已经装过 magpie 的，可以在设置页直接指到它那份，跳过这次下载
 - **Hana 启动即拉起 magpie**（无托盘、无窗口），**Hana 关闭即随之停止** —— 进程的开关握在 Hana 手里
 - **整页工作区**：在 Hana 里直接用 magpie 的完整界面，配色跟随 Hana 主题
 - **magpie 用不上的功能可以隐藏**（只藏入口，不解除底层能力）
@@ -33,16 +33,16 @@ magpie 是个很好用的东西：一个界面统一管住机器上所有 AI age
 
 ```
 {HANA_HOME}/apps/magpie-hana/         插件本体（只读）
-  vendor/magpie-windows-amd64.exe     内置的 exe
+  vendor/exe.json                     取本体的来源与校验锚点（不带 exe）
 {HANA_HOME}/app-data/magpie-hana/     运行时数据（可写、卸载保留）
-  bin/magpie.exe                      从 vendor 播种来的
+  bin/magpie.exe                      首次运行时取到的本体
   bin/data/                           便携模式：magpie 的全部状态都在这
 ```
 
 - **不碰** `~/.config/magpie`（你自己装的 magpie 的配置目录）
 - **不抢** 3425 端口
 - **不自动更新** exe（更新会重启进程、中断对话，所以交给你手动决定）
-- exe 只在**缺失时**从包内播种，**已存在绝不覆盖**（避免降级事故）
+- 本体只在**缺失时**才去取，**已存在绝不覆盖**（避免降级事故）。所以包里那份二进制已经去掉：它只对从没跑过 magpie 的机器有意义，而现有用户的 exe 早被 magpie 自己更新走了
 
 ## 界面
 
@@ -66,9 +66,10 @@ magpie(action="start"|"stop")  手动起停
 
 ## 已知边界
 
-- **仅 Windows**。exe 只带了 Windows 版；市场包 50 MiB 的限制装不下多平台的 exe。
+- **仅 Windows**。取的是上游的 `magpie-windows-amd64.exe`（ARM 机器另有 arm64 的资产，本 App 还没接）。
+- **首次启动要取本体**：首次运行要等十几秒到一分钟（100 MB 量级，实测 2.1～8.4 MB/s），卡片里会显示百分比与字节数；之后只要几秒。
+- **离线要靠手工投放**：分发站与 GitHub 都不通时，把 `magpie-windows-amd64.exe` 放进 App 目录的 `vendor/` 再启动，它会复制进数据目录（已有本体时不覆盖）。
 - **更新需手动**：magpie 会自更新，但 `magpie web` 模式本身不含自动更新逻辑；本 App 也不自动执行，因为更新会重启进程。
-- **首次启动要等几秒**：工作区会显示「magpie 正在启动…」，就绪后自动切换。
 
 ## 开发
 

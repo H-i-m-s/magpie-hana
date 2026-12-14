@@ -18,12 +18,13 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { createServer, request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { userInfo } from "node:os";
 import { connect } from "node:net";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { brotliDecompressSync, gunzipSync, inflateSync, inflateRawSync } from "node:zlib";
 // 托管进程的环境快照。
 //
@@ -134,8 +135,11 @@ const state = {
   serverTheme: "",       // Hana 当前主题名（服务端从 preferences.json 读，作 auto 的兜底）
   themeApplied: "",      // 实际生效的主题（诊断用）
   view: "",              // 上次停在 magpie 的哪一页（agents/providers/usage/…）
+  // 取本体（app-data/bin/magpie.exe 不存在时才会发生）：
+  //   只在第一次启动且哪里都找不到本体时跑一次，跑完就交给 magpie 自己更新。
+  provision: null,       // { active, phase, version, url, got, total, error }
   lastError: null,
-  phase: "starting",   // starting | waiting-magpie | ready | error | stopping
+  phase: "starting",   // starting | provisioning | waiting-magpie | ready | error | stopping
   requests: 0,
   rewrites: 0,
   magpiePid: null,
@@ -2189,9 +2193,42 @@ ${THEME_CLIENT}
   @keyframes sp{to{transform:rotate(360deg)}}
   .m{color:var(--muted,#8b8d98);font-size:12.5px;margin-top:6px;word-break:break-all}
 </style></head><body><div class="w">
-  <div class="s"></div><div>magpie 正在启动…</div>
-  <div class="m">${reason || "首次启动需要一点时间"}</div>
-</div></body></html>`;
+  <div class="s"></div><div id="wt">magpie 正在启动…</div>
+  <div class="m" id="wm">${reason || "首次启动需要一点时间"}</div>
+</div>
+<script>
+// 首次运行要先取本体（约 107MB）。不轮询的话，这个页面会一直写「正在启动」，
+// 用户不知道它是在下载、卡了、还是已经在跑：三件事得像三件事。
+// 就绪就 reload（那时流程图已经切到 magpie 自己的界面）。
+(function () {
+  var wt = document.getElementById("wt"), wm = document.getElementById("wm");
+  var dead = false;
+  function mb(n) { return (n / 1048576).toFixed(1); }
+  function tick() {
+    if (dead) return;
+    fetch("/_hana/status", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j && j.phase === "ready") { dead = true; location.reload(); return; }
+        var p = j && j.provision;
+        if (j && j.phase === "error") {
+          wt.textContent = "magpie 没起来";
+          wm.textContent = j.error || (p && p.error) || "未知错误";
+          return;
+        }
+        if (p && p.active) {
+          wt.textContent = p.phase === "verify" ? "正在校验本体…" : "正在获取 magpie 本体";
+          if (p.phase === "feed") wm.textContent = "正在查分发站上的最新版";
+          else if (p.total > 0) wm.textContent = Math.floor((p.got * 100) / p.total) + "%  " + mb(p.got) + " / " + mb(p.total) + " MB";
+          else wm.textContent = mb(p.got) + " MB";
+        }
+        setTimeout(tick, 900);
+      })
+      .catch(function () { setTimeout(tick, 1500); });
+  }
+  tick();
+})();
+</script></body></html>`;
 }
 
 function sendHtml(res, text) {
@@ -2900,6 +2937,7 @@ async function handleInternal(req, res) {
       themeApplied: state.themeApplied,
       themeVarsCached: !!(themeCache && themeCache.vars),
       view: state.view || readView(),
+      provision: state.provision,
       diagCount: state.diag.length,
       cache: { ...state.cacheStats, entries: state.cacheCount, paths: [...CACHED_GETS.keys()] },
       env: envSnapshot(),
@@ -2982,6 +3020,196 @@ async function handleInternal(req, res) {
   }
 
   return false;
+}
+
+// ── 取本体（bin 里没有、用户也没指定时才会跑）───────────────────────
+// 为什么不放在 App 入口：AppHost 的出站白名单只有 127.0.0.1 与 github.com，
+// 响应上限 8MB；而本体是 100MB 量级。代理进程是 network: external，不受这两条约束，
+// 而且它本来就负责把外部文件落盘（见 /_hana/draw）。
+//
+// 信任链只有两层：分发站给的元数据（url + sha256）+ HTTPS。
+// Windows 版的上游产物没有 Authenticode 签名（实测 NotSigned），所以不要对外
+// 宣称「已验签」：sha256 能挡传输损坏与续传拼接错误，挡不了分发站自身被篡改。
+const PROVISION_FEED = "https://usemagpie.ai/api/latest";
+const PROVISION_FALLBACK_BASE = "https://github.com/yetone/magpie-releases/releases/latest/download/";
+const PROVISION_ASSET = "magpie-windows-amd64.exe";
+const PROVISION_BUDGET_MS = 20 * 60 * 1000;   // 整体预算：慢网络也够跑完 100MB
+const PROVISION_IDLE_MS = 60 * 1000;          // 单次连接多久没数据算卡死
+
+function msgo(e) { return e && e.message ? String(e.message) : String(e); }
+
+// 进度只往 state 里写，界面与 App 都从 /_hana/status 读一份。
+// 字段合并而不是整个替换：下载途中只想改 got，不想把 total/version 冲掉。
+function provisionReport(patch) {
+  state.provision = Object.assign(
+    { active: true, phase: "feed", version: "", url: "", got: 0, total: 0, error: "" },
+    state.provision || {}, patch || {});
+}
+
+// GET 一个 JSON。跟一次重定向就够（分发站与 GitHub 都是一跳）。
+function httpsJson(url, timeoutMs, depth = 0) {
+  return new Promise((resolve, reject) => {
+    if (depth > 3) return reject(new Error("重定向次数过多"));
+    const req = httpsRequest(url, { headers: { "User-Agent": "magpie-hana", Accept: "application/json" } }, (res) => {
+      const code = res.statusCode || 0;
+      if (code >= 300 && code < 400 && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, url).toString();
+        return httpsJson(next, timeoutMs, depth + 1).then(resolve, reject);
+      }
+      if (code !== 200) { res.resume(); return reject(new Error("HTTP " + code)); }
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => {
+        buf += c;
+        if (buf.length > 2_000_000) { req.destroy(); reject(new Error("元数据过大")); }
+      });
+      res.on("end", () => {
+        try { resolve(JSON.parse(buf)); } catch { reject(new Error("元数据不是 JSON")); }
+      });
+      res.on("error", reject);
+    });
+    req.setTimeout(timeoutMs, () => { req.destroy(new Error("元数据请求超时")); });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+// 从分发站拿“当前最新版在哪、多大、sha256 是多少”。
+// 不用 GitHub API：那本匿名配额在这台机器上被耗到过 0（见 lib/update-check.mjs 的说明）。
+async function readProvisionFeed() {
+  const j = await httpsJson(PROVISION_FEED, 15000);
+  const a = j && j.assets && j.assets[PROVISION_ASSET];
+  if (!a) throw new Error(`分发站没给出 ${PROVISION_ASSET}（版本 ${(j && j.version) || "?"}）`);
+  const sha256 = String(a.sha256 || "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error("分发站没给出 sha256，拒绝下载");
+  const primary = String(a.url || "");
+  const fallback = String(a.github || "") || PROVISION_FALLBACK_BASE + PROVISION_ASSET;
+  if (!/^https:\/\//.test(primary) && !/^https:\/\//.test(fallback)) {
+    throw new Error("分发站没给出可用的下载地址");
+  }
+  return { version: String(j.version || ""), sha256, primary, fallback, size: Number(a.size) || 0 };
+}
+
+// 下载到 dest（可续传）。返回 { bytes, reused }。
+// 断点续传是必要的：100MB 在国内链路上中途断一次很常见，从头来一次就是几分钟。
+function downloadFile(url, dest, opts) {
+  const { size = 0, deadline = Date.now() + PROVISION_BUDGET_MS, depth = 0 } = opts || {};
+  return new Promise((resolve, reject) => {
+    if (depth > 4) return reject(new Error("重定向次数过多"));
+    if (Date.now() > deadline) return reject(new Error("下载超时"));
+
+    const have = existsSync(dest) ? statSync(dest).size : 0;
+    if (size > 0 && have === size) return resolve({ bytes: have, reused: true });
+    if (size > 0 && have > size) { try { rmSync(dest, { force: true }); } catch { /* 忽略 */ } }
+    const from = existsSync(dest) ? statSync(dest).size : 0;
+
+    const headers = { "User-Agent": "magpie-hana", "Accept-Encoding": "identity" };
+    if (from > 0) headers.Range = "bytes=" + from + "-";
+
+    const req = httpsRequest(url, { headers }, (res) => {
+      const code = res.statusCode || 0;
+      if (code >= 300 && code < 400 && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, url).toString();
+        return downloadFile(next, dest, { ...opts, depth: depth + 1 }).then(resolve, reject);
+      }
+      if (code !== 200 && code !== 206) {
+        res.resume();
+        return reject(new Error("HTTP " + code));
+      }
+      // 206 = 服务端认了 Range；200 = 不认，只能从头写。
+      const append = code === 206 && from > 0;
+      if (!append) { try { rmSync(dest, { force: true }); } catch { /* 忽略 */ } }
+      const startAt = append ? from : 0;
+      const len = Number(res.headers["content-length"] || 0);
+      const total = size > 0 ? size : startAt + len;
+      provisionReport({ phase: "download", url, got: startAt, total: total || 0 });
+
+      const out = createWriteStream(dest, append ? { flags: "a" } : { flags: "w" });
+      let got = startAt;
+      let lastTick = 0;
+      res.on("data", (chunk) => {
+        got += chunk.length;
+        const now = Date.now();
+        if (now - lastTick > 250) { lastTick = now; provisionReport({ got }); }
+      });
+      res.on("aborted", () => { out.destroy(); reject(new Error("连接中断")); });
+      res.on("error", (e) => { out.destroy(); reject(e); });
+      out.on("error", reject);
+      out.on("finish", () => resolve({ bytes: got, reused: false }));
+      res.pipe(out);
+    });
+    req.setTimeout(PROVISION_IDLE_MS, () => { req.destroy(new Error("连接空闲超时")); });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function sha256OfFile(path) {
+  return new Promise((resolve, reject) => {
+    const h = createHash("sha256");
+    const s = createReadStream(path);
+    s.on("data", (c) => h.update(c));
+    s.on("end", () => resolve(h.digest("hex")));
+    s.on("error", reject);
+  });
+}
+
+// 取本体主流程。只做两件事：把一份可校验的最新版放到 exe 的位置，然后告诉调用方可以起了。
+// 不在这里起进程：起进程还是走 startMagpie，保持“一只入口”的写法。
+async function provisionExe({ exe, cwd }) {
+  const part = exe + ".part";
+  const deadline = Date.now() + PROVISION_BUDGET_MS;
+  state.phase = "provisioning";
+  state.lastError = null;
+  provisionReport({ active: true, phase: "feed", version: "", url: "", got: 0, total: 0, error: "" });
+  log("bin 里没有 magpie，开始获取本体（首次运行）");
+  try {
+    // 别人（另一次启动 / 用户自己）刚刚放下了：不再重复取。
+    if (existsSync(exe)) { try { rmSync(part, { force: true }); } catch { /* 忽略 */ } return; }
+    mkdirSync(dirname(exe), { recursive: true });
+
+    const meta = await readProvisionFeed();
+    provisionReport({ version: meta.version, total: meta.size || 0 });
+    log(`分发站报的最新版：${meta.version}（${(meta.size / 1048576).toFixed(1)} MB）`);
+
+    // 两个源：分发站自己的副本、GitHub 的 Release。前一个不行就换后一个。
+    // 换源前清掉半份：不同 URL 上的字节虽然应当是同一个构建，但半截文件混不得。
+    const sources = [meta.primary, meta.fallback].filter((u, i, a) => u && a.indexOf(u) === i);
+    let lastErr = null;
+    for (const url of sources) {
+      try {
+        await downloadFile(url, part, { size: meta.size, deadline });
+        provisionReport({ phase: "verify" });
+        const got = await sha256OfFile(part);
+        if (got !== meta.sha256) {
+          try { rmSync(part, { force: true }); } catch { /* 忽略 */ }
+          throw new Error(`校验不符（本地 ${got.slice(0, 12)}…，应为 ${meta.sha256.slice(0, 12)}…）`);
+        }
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        log(`从 ${url} 取失败：${msgo(e)}`);
+        try { rmSync(part, { force: true }); } catch { /* 忽略 */ }
+      }
+    }
+    if (lastErr) throw lastErr;
+
+    // 原子落定：先确认目标还没出现，再改名。
+    if (existsSync(exe)) { try { rmSync(part, { force: true }); } catch { /* 忽略 */ } }
+    else renameSync(part, exe);
+    provisionReport({ active: false, phase: "done", got: statSync(exe).size, total: statSync(exe).size });
+    log(`本体已就位：${exe}（${statSync(exe).size} 字节）`);
+  } catch (e) {
+    // 失败就停在这里，不自己重试：重试语义在 App 那边（启动退避与“再来一次”按钮）。
+    state.phase = "error";
+    state.lastError = "取本体失败：" + msgo(e);
+    provisionReport({ active: false, phase: "error", error: state.lastError });
+    log(state.lastError);
+    try { rmSync(part, { force: true }); } catch { /* 忽略 */ }
+  }
 }
 
 // ── 启停 magpie ──────────────────────────────────────────────────────────────
@@ -3233,7 +3461,7 @@ function shutdown() {
 }
 
 function main() {
-  const opts = { exe: "", cwd: "", port: 0, marker: "", hidden: null, theme: null, view: "" };
+  const opts = { exe: "", cwd: "", port: 0, marker: "", hidden: null, theme: null, view: "", provision: false };
   for (const a of process.argv.slice(2)) {
     const i = a.indexOf("=");
     if (i < 0) continue;
@@ -3245,6 +3473,7 @@ function main() {
     else if (k === "--hidden") opts.hidden = v;
     else if (k === "--theme") opts.theme = v;
     else if (k === "--view") opts.view = v;
+    else if (k === "--provision") opts.provision = v === "1";
   }
   if (opts.hidden !== null) {
     state.hidden = new Set(opts.hidden.split(",").map((s) => s.trim()).filter(Boolean));
@@ -3325,7 +3554,14 @@ function main() {
     process.stdout.write(`MAGPIE_PROXY_READY port=${state.listenPort}\n`);
     if (opts.marker) process.stdout.write(`${opts.marker}\n`);
     log(`代理监听 127.0.0.1:${state.listenPort}`);
-    startMagpie({ exe: opts.exe, cwd: opts.cwd });
+    // 没有本体时先取本体。取本体期间服务已经能答 /_hana/status（卡片里的进度页靠它），
+    // 取到之后再 spawn；失败则停在 error，不自己循环重试。
+    if (opts.provision && !existsSync(opts.exe)) {
+      provisionExe({ exe: opts.exe, cwd: opts.cwd })
+        .then(() => { if (existsSync(opts.exe)) startMagpie({ exe: opts.exe, cwd: opts.cwd }); });
+    } else {
+      startMagpie({ exe: opts.exe, cwd: opts.cwd });
+    }
   });
 
   process.on("SIGTERM", shutdown);
