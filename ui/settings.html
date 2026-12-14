@@ -75,6 +75,7 @@
       margin-bottom: 12px;
     }
     .row { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding: 8px 0; }
+    .row[hidden] { display: none; }   /* .row 自带 display:flex，会把 UA 的 [hidden] 压掉 */
     .row + .row { border-top: 1px solid var(--s-line); }
     .who { min-width: 0; }
     .name { font-size: 13.5px; color: var(--s-text); }
@@ -253,13 +254,20 @@
     <div class="row">
       <div class="who">
         <div class="name">magpie 本体</div>
-        <div class="desc">本 App 不自带那份 exe：首次运行会从 <b>usemagpie.ai</b> 获取一份最新版（100 MB 量级，下载后校验 sha256，不符就丢掉重来）。已经在本机装过 magpie 的，可以把它那份的路径填在下面，省掉这次下载。装好后 magpie 会自更新，本 App 不接管更新。</div>
+        <div class="desc">本 App 不自带 exe：第一次启动先看你电脑上是不是已经装过 magpie，有就直接用你那份，不再下载；没有才从 <b>usemagpie.ai</b> 取一份最新版（100 MB 量级，下载后校验 sha256）。也可以把已装的那份的路径填在下面。<br>装好后 magpie 会自更新，本 App 不接管更新。</div>
       </div>
       <div class="card-right">
         <span class="save-note" id="exeSave"></span>
       </div>
     </div>
     <div class="kv" id="exeKv">正在读取…</div>
+    <div class="row" id="discoveredRow" hidden>
+      <div class="who">
+        <div class="name">本机已装的 magpie</div>
+        <div class="desc" id="discoveredDesc">正在看本机装没装 magpie…</div>
+      </div>
+      <button class="s-btn" id="discoveredToggle" type="button">改回自己取</button>
+    </div>
     <div class="row">
       <div class="who">
         <div class="name">用本机已有的 magpie</div>
@@ -787,6 +795,7 @@
     const EXE_SOURCE_LABEL = {
       bin: '数据目录里那份（本 App 自己的）',
       configured: '你指定的那份',
+      discovered: '你本机已装的 magpie',
       vendor: 'vendor/ 里投放的那份（已复制进数据目录）',
       download: '首次运行时获取的',
     };
@@ -795,6 +804,7 @@
       const e = (st && st.exe) || {};
       const p = st && st.provision;
       if (p && p.active) {
+        if (p.phase === 'discover') return '正在看本机有没有装 magpie…';
         if (p.phase === 'feed') return '正在查分发站上的最新版…';
         if (p.phase === 'verify') return '正在校验本体…';
         const pct = p.total > 0 ? Math.floor((p.got * 100) / p.total) + '%  ' : '';
@@ -805,7 +815,8 @@
       }
       if (p && p.phase === 'error') return '获取失败：' + (p.error || '未知错误') + '（可按上面的「启动 / 停止」重来）';
       const label = EXE_SOURCE_LABEL[e.source] || e.source || '—';
-      return label + (e.path ? ' · ' + e.path : '') + (p && p.version ? ' · ' + p.version : '');
+      const ver = e.version || (p && p.version) || '';
+      return label + (e.path ? ' · ' + e.path : '') + (ver ? ' · ' + ver : '');
     }
 
     function syncExeCard(st) {
@@ -823,7 +834,46 @@
       const pf = st.platform;
       const hint = pf && pf.verified === false ? `  ·  ${pf.label} 上还没实测过` : '';
       exeKv.textContent = txt + hint;
+      syncDiscovered(st);
     }
+
+    // 自动发现那一条的明示与开关：现在用的是哪份、要不要改回。
+    const discRow = document.getElementById('discoveredRow');
+    const discDesc = document.getElementById('discoveredDesc');
+    const discBtn = document.getElementById('discoveredToggle');
+
+    function syncDiscovered(st) {
+      const e = (st && st.exe) || {};
+      if (e.ignoreDiscovered) {
+        discRow.hidden = false;
+        discDesc.textContent = '你选了不用本机那份 magpie。本 App 会自己取一份放进数据目录。';
+        discBtn.textContent = '重新用本机的';
+        discBtn.dataset.ignore = 'false';
+      } else if (e.source === 'discovered' || e.hasDiscovered) {
+        discRow.hidden = false;
+        discDesc.textContent = '在你电脑上发现了一份已装的 magpie，这次用它，没有重新下载。';
+        discBtn.textContent = '改回自己取';
+        discBtn.dataset.ignore = 'true';
+      } else {
+        discRow.hidden = true;
+      }
+    }
+
+    discBtn.addEventListener('click', async () => {
+      const ignore = discBtn.dataset.ignore === 'true';
+      try {
+        const r = await api(`${ROUTE}/exe-discovered`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ignore }),
+        });
+        if (r && r.ok === false) throw new Error(r.error || '服务端没接受这次改动');
+        setExeNote('已保存', 'ok', true);
+        void refresh();
+      } catch (e) {
+        setExeNote('保存失败：' + ((e && e.message) || e), 'err');
+      }
+    });
 
     function setExeNote(text, kind, fade) {
       exeSaveNote.textContent = text || '';

@@ -81,6 +81,9 @@ export default defineApp(async (sdk) => {
   // 上次停在 magpie 的哪一页。这份记录由代理进程（runtime/proxy.mjs）写，
   // 它与 App 共用同一个 dataDir（代理的 cwd 就是这个目录）。
   const viewFile = join(dataDir, "view.json");
+  // 自动发现并采用的本机 magpie 记在这里（由代理写入）。它属于环境事实，不是用户设置，
+  // 所以与 ui.json 分开：用户没填过，输入框里就不该冒出别人的路径。
+  const discoveredFile = join(dataDir, "discovered.json");
 
   log(`apply | dataDir=${dataDir} | appRoot=${appRoot} | v${APP_VERSION}`);
 
@@ -121,8 +124,11 @@ export default defineApp(async (sdk) => {
     themeChoice: "auto",     // 主题：auto（跟随 Hana）| 具体主题名
     hidden: ["library", "sessions"],
     view: "",                // 上次停在 magpie 的哪一页（由代理落盘，见 runtime/proxy.mjs）
-    exeSource: "",           // bin | configured | vendor | download（最近一次解析结果）
+    exeSource: "",           // bin | configured | discovered | vendor | download
     exeOverride: "",         // 用户在设置页指定的 exe 路径（空 = 没指定）
+    discoveredPath: "",      // 自动发现并采用的本机 magpie（discovered.json 里那条）
+    discoveredVersion: "",   // 那一份的版本（--version 认出来的）
+    ignoreDiscovered: false, // 用户说过「别用我本机的 magpie」
     provision: null,         // 代理报上来的取本体进度（只转给界面看）
     seeding: null,
     mediaOk: null,           // 生图供应商注册结果（null = 还没跑）
@@ -134,6 +140,7 @@ export default defineApp(async (sdk) => {
     state.hidden = ui.hidden;
     state.themeChoice = ui.theme;
     state.exeOverride = ui.exePath;
+    state.ignoreDiscovered = ui.ignoreDiscovered;
     state.view = readSavedView();
   }
 
@@ -145,10 +152,11 @@ export default defineApp(async (sdk) => {
           hidden: Array.isArray(j.hidden) ? j.hidden : ["library", "sessions"],
           theme: typeof j.theme === "string" && j.theme ? j.theme : "auto",
           exePath: typeof j.exePath === "string" ? j.exePath : "",
+          ignoreDiscovered: j.ignoreDiscovered === true,
         };
       }
     } catch { /* 忽略 */ }
-    return { hidden: ["library", "sessions"], theme: "auto", exePath: "" };
+    return { hidden: ["library", "sessions"], theme: "auto", exePath: "", ignoreDiscovered: false };
   }
 
   function saveUi() {
@@ -157,16 +165,31 @@ export default defineApp(async (sdk) => {
         hidden: state.hidden, theme: state.themeChoice,
         // 空串不落盘：没有指定就是没有，别给下一版留一个「空路径」的尾巴。
         ...(state.exeOverride ? { exePath: state.exeOverride } : {}),
+        ...(state.ignoreDiscovered ? { ignoreDiscovered: true } : {}),
       }, null, 2), "utf8");
     } catch (e) { warn(`保存 ui.json 失败：${msgOf(e)}`); }
+  }
+
+  // 自动发现并采用的本机 magpie（代理写完落盘在 dataDir/discovered.json）。
+  // 文件不在、路径被删、用户说过不要：都当没有，回到默认。
+  function readDiscovered() {
+    if (state.ignoreDiscovered) return null;
+    try {
+      if (!existsSync(discoveredFile)) return null;
+      const j = JSON.parse(readFileSync(discoveredFile, "utf8"));
+      const p = j && typeof j.path === "string" ? j.path : "";
+      if (!p || !existsSync(p)) return null;
+      return { path: p, version: typeof j.version === "string" ? j.version : "" };
+    } catch { return null; }
   }
 
   // ── 本体就位（绝不在已存在时覆盖，见 doc §6）────────────────────────────
   // 返回 { path, source }。source 取值：
   //   bin        已经在 app-data/bin 里（绝大多数情况，什么都不做）
   //   configured 用户在设置页指了一个本机 magpie
+  //   discovered 上次自动发现的本机 magpie（用户没指定时才会看它）
   //   vendor     用户手工把 exe 放进了 vendor/（离线部署兜底）
-  //   download   以上都没有，交给代理进程去官方分发站取
+  //   download   以上都没有，交给代理进程去官方分发站取（取之前代理还会再找一次本机）
   // 为什么不在这里下：AppHost 的出站白名单只列了 127.0.0.1 / GitHub，
   // 而且 sdk.network 的响应上限是 8MB；代理进程是 network: external，不受这两条约束。
   function resolveExe() {
@@ -189,6 +212,13 @@ export default defineApp(async (sdk) => {
       }
       log(`用你指定的 magpie：${override}`);
       return { path: override, source: "configured" };
+    }
+
+    // 自动发现的本机 magpie（用户没指定、bin 里也没有时才看它）。
+    const found = readDiscovered();
+    if (found) {
+      log(`用本机已有的 magpie：${found.path}${found.version ? `（${found.version}）` : ""}`);
+      return { path: found.path, source: "discovered", version: found.version };
     }
 
     // 手工投放点用上游的资产名：Windows 是 magpie-windows-amd64.exe，
@@ -268,6 +298,8 @@ export default defineApp(async (sdk) => {
     // 不在这里抛错，把取本体这件事交给代理——它才有不限大小的外网。
     const resolved = resolveExe();
     state.exeSource = resolved.source;
+    state.discoveredPath = resolved.source === "discovered" ? resolved.path : "";
+    state.discoveredVersion = resolved.source === "discovered" ? (resolved.version || "") : "";
     mkdirSync(magpieDataDir, { recursive: true });
 
     const port = pickProxyPort(reusePort);
@@ -617,10 +649,26 @@ export default defineApp(async (sdk) => {
     };
   }
 
+  // 自动发现那一条：用还是不用。两个方向都把旧发现记录清掉（要么不用了，要么重找一遍）。
+  async function actSetDiscovered(args) {
+    const ignore = !!(args && args.ignore === true);
+    state.ignoreDiscovered = ignore;
+    saveUi();
+    try { if (existsSync(discoveredFile)) rmSync(discoveredFile, { force: true }); } catch { /* 忽略 */ }
+    state.discoveredPath = "";
+    return {
+      text: ignore
+        ? "已改为：不用本机那份 magpie，由本 App 自己取（下次启动生效）。"
+        : "已改为：优先用本机已装的 magpie，找不到再自己取（下次启动生效）。",
+      data: { ignoreDiscovered: ignore },
+    };
+  }
+
   // 本体从哪来，一句话说清（工具与设置页共用）。
   function exeSourceLabel() {
     switch (state.exeSource) {
       case "configured": return `你指定的 ${state.exeOverride}`;
+      case "discovered": return `本机已装的 magpie：${state.discoveredPath}`;
       case "vendor": return "vendor/ 里投放的那份（已复制进数据目录）";
       case "download": {
         const p = state.provision;
@@ -799,8 +847,15 @@ export default defineApp(async (sdk) => {
             // path 报的是实际要跑的那一个（指定了就是指定的那个）。
             exe: {
               source: state.exeSource || "",
-              path: state.exeSource === "configured" ? state.exeOverride : exePath,
+              path: state.exeSource === "configured" ? state.exeOverride
+                : state.exeSource === "discovered" ? state.discoveredPath
+                : exePath,
               override: state.exeOverride,
+              // 自动发现：路径与版本、是否被叫停、有没有一份发现记录。
+              discovered: state.discoveredPath || "",
+              version: state.discoveredVersion || "",
+              ignoreDiscovered: !!state.ignoreDiscovered,
+              hasDiscovered: existsSync(discoveredFile),
             },
             provision: state.provision || null,
             // 平台：设置页用它提醒「本平台未实测」。认不出的平台把原因一并给出。
@@ -841,6 +896,14 @@ export default defineApp(async (sdk) => {
         try {
           const body = await c.req.json().catch(() => ({}));
           return c.json(await actSetExe({ path: body.path }));
+        } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 400); }
+      });
+
+      // 自动发现的本机 magpie 要不要用。body: { ignore: true|false }
+      app.post("/magpie-hana/exe-discovered", async (c) => {
+        try {
+          const body = await c.req.json().catch(() => ({}));
+          return c.json(await actSetDiscovered({ ignore: body.ignore }));
         } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 400); }
       });
 

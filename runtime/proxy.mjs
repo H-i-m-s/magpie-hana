@@ -28,6 +28,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { brotliDecompressSync, gunzipSync, inflateSync, inflateRawSync } from "node:zlib";
 // 平台差异（资产名、可执行位、spawn 选项）全在那一份里，这里不写 if (platform)。
 import { platformInfo } from "./platform.mjs";
+// 本机已有 magpie 时就不下载（见那份文件顶部的说明）。
+import { discoverMagpie } from "./discover.mjs";
 // 托管进程的环境快照。
 //
 // 为什么要这个：magpie 靠「用户目录 + 各家 agent 的配置文件」判断本机装了哪些 agent。
@@ -140,6 +142,7 @@ const state = {
   // 取本体（app-data/bin/magpie.exe 不存在时才会发生）：
   //   只在第一次启动且哪里都找不到本体时跑一次，跑完就交给 magpie 自己更新。
   provision: null,       // { active, phase, version, url, got, total, error }
+  discovered: null,      // 本次启动自动发现并采用的本机 magpie：{ path, version }
   lastError: null,
   phase: "starting",   // starting | provisioning | waiting-magpie | ready | error | stopping
   requests: 0,
@@ -2219,10 +2222,15 @@ ${THEME_CLIENT}
           return;
         }
         if (p && p.active) {
-          wt.textContent = p.phase === "verify" ? "正在校验本体…" : "正在获取 magpie 本体";
-          if (p.phase === "feed") wm.textContent = "正在查分发站上的最新版";
-          else if (p.total > 0) wm.textContent = Math.floor((p.got * 100) / p.total) + "%  " + mb(p.got) + " / " + mb(p.total) + " MB";
-          else wm.textContent = mb(p.got) + " MB";
+          if (p.phase === "discover") {
+            wt.textContent = "正在看本机有没有装 magpie";
+            wm.textContent = "有就直接用它，没有才下载";
+          } else {
+            wt.textContent = p.phase === "verify" ? "正在校验本体…" : "正在获取 magpie 本体";
+            if (p.phase === "feed") wm.textContent = "正在查分发站上的最新版";
+            else if (p.total > 0) wm.textContent = Math.floor((p.got * 100) / p.total) + "%  " + mb(p.got) + " / " + mb(p.total) + " MB";
+            else wm.textContent = mb(p.got) + " MB";
+          }
         }
         setTimeout(tick, 900);
       })
@@ -2940,6 +2948,7 @@ async function handleInternal(req, res) {
       themeVarsCached: !!(themeCache && themeCache.vars),
       view: state.view || readView(),
       provision: state.provision,
+      discovered: state.discovered,
       diagCount: state.diag.length,
       cache: { ...state.cacheStats, entries: state.cacheCount, paths: [...CACHED_GETS.keys()] },
       env: envSnapshot(),
@@ -3166,18 +3175,42 @@ function sha256OfFile(path) {
   });
 }
 
-// 取本体主流程。只做两件事：把一份可校验的最新版放到 exe 的位置，然后告诉调用方可以起了。
-// 不在这里起进程：起进程还是走 startMagpie，保持“一只入口”的写法。
+// 记下「这次自动发现并采用的本机 magpie」，下次启动直接命中，不用再探测。
+// 放在 dataDir（proxy 的 cwd 就是它），与 ui.json 分开：那是用户自己的设置，
+// 这是环境事实——用户没填过，输入框里就不该冒出别人的路径。
+function saveDiscovered(found) {
+  try {
+    writeFileSync(join(process.cwd(), "discovered.json"),
+      JSON.stringify({ path: found.path, version: found.version, at: new Date().toISOString() }, null, 2), "utf8");
+  } catch (e) { log(`写 discovered.json 失败：${msgo(e)}`); }
+}
+
+// 取本体主流程。
+// 顺序：别人刚放下 → 本机已装 magpie → 下载。
+// 返回实际要跑的 exe 路径（失败返回 null）；起进程仍交给 startMagpie，保持「一只入口」。
 async function provisionExe({ exe, cwd }) {
   const part = exe + ".part";
   const deadline = Date.now() + PROVISION_BUDGET_MS;
   state.phase = "provisioning";
   state.lastError = null;
-  provisionReport({ active: true, phase: "feed", version: "", url: "", got: 0, total: 0, error: "" });
-  log("bin 里没有 magpie，开始获取本体（首次运行）");
+  provisionReport({ active: true, phase: "discover", version: "", url: "", got: 0, total: 0, error: "" });
+  log("bin 里没有 magpie，先看本机是不是已经装了");
   try {
     // 别人（另一次启动 / 用户自己）刚刚放下了：不再重复取。
-    if (existsSync(exe)) { try { rmSync(part, { force: true }); } catch { /* 忽略 */ } return; }
+    if (existsSync(exe)) { try { rmSync(part, { force: true }); } catch { /* 忽略 */ } return exe; }
+
+    // 本机已经装了就直接用它，不进下载。给「本来就装过 magpie」的人省 108 MB；
+    // 结果记在 discovered.json，设置页与工具状态都写明来源，可以一键改回默认。
+    const found = await discoverMagpie({ env: realUserEnv() || process.env, platform: process.platform, log });
+    if (found) {
+      state.discovered = found;
+      saveDiscovered(found);
+      provisionReport({ active: false, phase: "discovered", version: found.version, got: 0, total: 0 });
+      log(`用本机已有的 magpie：${found.path}（${found.version}）`);
+      return found.path;
+    }
+    log("本机没找到，开始获取本体");
+    provisionReport({ active: true, phase: "feed", version: "", url: "", got: 0, total: 0, error: "" });
     mkdirSync(dirname(exe), { recursive: true });
 
     const meta = await readProvisionFeed();
@@ -3217,6 +3250,7 @@ async function provisionExe({ exe, cwd }) {
     }
     provisionReport({ active: false, phase: "done", got: statSync(exe).size, total: statSync(exe).size });
     log(`本体已就位：${exe}（${statSync(exe).size} 字节）`);
+    return exe;
   } catch (e) {
     // 失败就停在这里，不自己重试：重试语义在 App 那边（启动退避与“再来一次”按钮）。
     state.phase = "error";
@@ -3224,6 +3258,7 @@ async function provisionExe({ exe, cwd }) {
     provisionReport({ active: false, phase: "error", error: state.lastError });
     log(state.lastError);
     try { rmSync(part, { force: true }); } catch { /* 忽略 */ }
+    return null;
   }
 }
 
@@ -3593,7 +3628,7 @@ function main() {
     // 取到之后再 spawn；失败则停在 error，不自己循环重试。
     if (opts.provision && !existsSync(opts.exe)) {
       provisionExe({ exe: opts.exe, cwd: opts.cwd })
-        .then(() => { if (existsSync(opts.exe)) startMagpie({ exe: opts.exe, cwd: opts.cwd }); });
+        .then((used) => { if (used && existsSync(used)) startMagpie({ exe: used, cwd: opts.cwd }); });
     } else {
       startMagpie({ exe: opts.exe, cwd: opts.cwd });
     }
