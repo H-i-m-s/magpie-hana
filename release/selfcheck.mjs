@@ -20,7 +20,7 @@
 //   2) manifest 声明的每个 UI route（卡片、设置页）都有对应的 ui/ 页面
 //   3) entry、runtime/、media/、ui/ 下的 .js 与 .mjs 语法通过；
 //      ui/*.html 里的内联 <script> 一并过一遍（这张 App 的逻辑大半写在卡片与设置页里）
-//   4) 随包携带的 magpie：exe、它的 MIT 许可证、版本号文件都在
+//   4) 随包携带的 magpie：vendor/exe.json 记着获取源与各平台资产名，MIT 许可证也在（exe 本身 2026-12-13 起不随包，首次运行时再取）
 //
 // 警告不拦发布：它们是「宿主会怎么处理」的提示，不影响这个包能不能装。
 //
@@ -182,13 +182,24 @@ for (const page of htmlPages) {
 }
 
 // ── 4) 随包携带的 magpie ────────────────────────────────────────────────────
+// exe 不随包走：首次运行按平台从上游获取（runtime/proxy.mjs 的 provision），
+// 包里只留 vendor/exe.json（获取源 + 各平台资产名 + Windows 的校验锚点），
+// 以及必须随包分发的 MIT 许可证。所以查的是这两样，不再查 exe 本身。
 const VENDOR = join(ROOT, "vendor");
-const exe = join(VENDOR, "magpie-windows-amd64.exe");
-if (!existsSync(exe)) {
-  fail("vendor/magpie-windows-amd64.exe 不存在；没带 exe 的包装上也起不来");
+const exeJson = join(VENDOR, "exe.json");
+if (!existsSync(exeJson)) {
+  fail("vendor/exe.json 不存在：出包后就不知道去取哪一份 magpie、怎么校验");
 } else {
-  const size = statSync(exe).size;
-  if (size < 10 * 1024 * 1024) fail(`vendor 里的 exe 只有 ${(size / 1024 / 1024).toFixed(2)} MiB，看起来不是完整件`);
+  try {
+    const meta = JSON.parse(readFileSync(exeJson, "utf8"));
+    if (typeof meta.feed !== "string" || !/^https:\/\//.test(meta.feed)) fail("vendor/exe.json 的 feed 不在或不是 https 地址");
+    const win = meta.assets?.["win32-amd64"];
+    if (!win?.asset || !win?.binary) fail("vendor/exe.json 里没有 win32-amd64 这条资产");
+    const sha = win?.verified?.sha256;
+    if (typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)) warn("vendor/exe.json 的 win32-amd64 没有 64 位小写 sha256 锚点；下载时只按 feed 自带的校验值核对");
+  } catch (e) {
+    fail(`vendor/exe.json 无法解析：${(e && e.message) || e}`);
+  }
 }
 const magpieLicense = join(VENDOR, "LICENSE-magpie");
 if (!existsSync(magpieLicense)) {
@@ -196,7 +207,6 @@ if (!existsSync(magpieLicense)) {
 } else if (!/MIT License/i.test(readFileSync(magpieLicense, "utf8"))) {
   fail("vendor/LICENSE-magpie 里没有看到 MIT License 字样，确认是不是拿错了文件");
 }
-if (!existsSync(join(VENDOR, "version.txt"))) warn("vendor/version.txt 不在，出包后就不知道带的是哪一版 magpie");
 
 // ── 输出 ───────────────────────────────────────────────────────────────────
 const ok = errors.length === 0;
