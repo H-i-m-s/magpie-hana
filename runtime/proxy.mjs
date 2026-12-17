@@ -20,7 +20,7 @@
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { spawn } from "node:child_process";
-import { createReadStream, createWriteStream, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { userInfo } from "node:os";
 import { connect } from "node:net";
@@ -3989,6 +3989,24 @@ function stopMagpie() {
   t.unref?.();
 }
 
+// ── magpie 子进程输出落盘 ───────────────────────────────────────────────────
+// 为什么：插件升级卡住时，magpie 自己打的日志是唯一线索（它不往 stdout 之外写）。
+// 写盘前做两件事：去掉 ANSI；把 URL 里的 k= 值（web key）换成 <redacted>。
+// 大小控制：超过 1MB 就轮转成 magpie.log.1（只留一个旧文件，覆盖旧的 .1）。
+// 任何写盘失败一律吞掉：排查用的日志不能反过来把代理搞挂。
+const MAGPIE_LOG_MAX_BYTES = 1024 * 1024;
+const magpieLogFile = () => join(process.cwd(), "magpie.log");
+const redactKey = (s) => String(s).replace(/([?&]k=)[^\s&#"'<>]+/g, "$1<redacted>");
+function appendMagpieLog(text) {
+  try {
+    const file = magpieLogFile();
+    try {
+      if (statSync(file).size > MAGPIE_LOG_MAX_BYTES) renameSync(file, file + ".1");
+    } catch { /* 文件还不存在：直接写新的 */ }
+    appendFileSync(file, redactKey(String(text).replace(ANSI, "")));
+  } catch { /* 写日志失败不影响主流程 */ }
+}
+
 async function startMagpie({ exe, cwd }) {
   if (!exe || !existsSync(exe)) {
     state.phase = "error";
@@ -4024,9 +4042,20 @@ async function startMagpie({ exe, cwd }) {
   state.magpiePid = child.pid;
   state.phase = "waiting-magpie";
 
+  appendMagpieLog(`\n===== ${new Date().toISOString()} spawn ${exe} (pid=${child.pid || "?"}) =====\n`);
+
   let buffer = "";
+  // 日志按行攒：key/ANSI 可能被 chunk 切开，攒齐一整行再脱敏落盘。
+  let logPending = "";
   const onChunk = (chunk) => {
-    buffer += chunk.toString("utf8");
+    const text = chunk.toString("utf8");
+    logPending += text;
+    const lines = logPending.split(/\r?\n/);
+    logPending = lines.pop();
+    for (const line of lines) appendMagpieLog(line + "\n");
+    if (logPending.length > 40000) { appendMagpieLog(logPending + "\n"); logPending = ""; }
+
+    buffer += text;
     const clean = buffer.replace(ANSI, "");
     const m = clean.match(/magpie web on\s+https?:\/\/[\d.]+:(\d+)\/\?k=([^\s]+)/);
     // 每一条公告都认：它自更新后会换个端口重新起来，只认第一次的话，
@@ -4050,6 +4079,8 @@ async function startMagpie({ exe, cwd }) {
   child.stderr.on("data", onChunk);
 
   child.on("exit", async (code, sig) => {
+    if (logPending) { appendMagpieLog(logPending + "\n"); logPending = ""; }
+    appendMagpieLog(`===== ${new Date().toISOString()} exit code=${code} signal=${sig} =====\n`);
     if (state.magpiePid !== child.pid) return;
     state.magpiePid = null;
     if (state.phase === "stopping") { state.upstreamPort = 0; return; }
@@ -4070,6 +4101,7 @@ async function startMagpie({ exe, cwd }) {
     scheduleRespawn();
   });
   child.on("error", (e) => {
+    appendMagpieLog(`===== ${new Date().toISOString()} error ${e && e.message} =====\n`);
     state.phase = "error";
     state.lastError = `spawn 失败：${e && e.message}`;
     log(state.lastError);
