@@ -2597,6 +2597,48 @@ function handleCachedGet(req, res) {
   return true;
 }
 
+// ── 干净登录的嵌入门（embed-gate）──────────────────────────────────────────
+// 干净登录的界面里嵌着它本机服务的 API token，所以它自己设了一道门（ui/embed-gate.js）：
+// 只有同源的父页面，或 magpie 桌面版窗口（wails.localhost / tauri.localhost）能渲染。
+// Hana 卡片是多层 iframe：Hana 窗口(127.0.0.1:34537) → 卡片壳 → 本代理(46788) → 插件页。
+// 最外层那个 http 来源不在它的名单里，页面就一直显示「此页面只能在 magpie 内运行。」
+// 做法：转发它的 embed-gate.js 时，把 Hana 宿主来源加进它的信任表。只改内存里这一份，
+// 磁盘上的插件文件不动；插件升级后只要这个函数还在就照样生效，改没命中会记日志。
+// Hana 服务端口是固定的（日志里一直是 34537），localhost 一并认下，免得换主机名写法就失效。
+const HANA_TRUSTED_ORIGINS = [
+  "http://127.0.0.1:34537", "http://localhost:34537",
+  "http://[::1]:34537",
+];
+const CLEAN_LOGIN_GATE_RE = /\/_magpie\/service\/embed-gate\.js$/;
+
+function patchCleanLoginGate(js) {
+  const anchor = "function trustedAncestor(entry, pageOrigin) {";
+  const at = js.indexOf(anchor);
+  if (at < 0) return null;
+  const head = "const HANA_TRUSTED_ORIGINS = new Set(" + JSON.stringify(HANA_TRUSTED_ORIGINS) + ");\n";
+  const inject = "\n  // Hana 卡片宿主：多出来的一层 http 祖先，视同受信\n" +
+    "  if (HANA_TRUSTED_ORIGINS.has(String(entry).trim().toLowerCase())) return true;";
+  return head + js.slice(0, at + anchor.length) + inject + js.slice(at + anchor.length);
+}
+
+// ── 干净登录账号行：大字用备注名、窄宽度下左对齐 ──────────────────
+// 账号名（大字）是 WorkBuddy 登录时返回的 accountId（有昵称是昵称，否则脱敏手机号），
+// 界面里改不了。插件自己的「备注」（详情里写，存 account.json）只在详情里显、不进列表。
+// 做法：转发它的 app.js 时改一行，有备注就用备注当大字（没备注仍是原名）；
+// 另转发它的 style.css 时补一条：窄宽度下 .proxy-row 的 align-items:center 会让
+// 叠成列的每个字段居中对齐，把它拉回 stretch（只在 ≤940px 的卡片式布局里）。
+// 都只改内存里这一份；锚点不在就原样转发并记日志。
+const CLEAN_LOGIN_APP_RE = /\/_magpie\/service\/app\.js$/;
+const CLEAN_LOGIN_CSS_RE = /\/_magpie\/service\/style\.css$/;
+const CLEAN_LOGIN_CSS_ADD = "\n/* Hana: 窄宽度下账号卡的字段被 align-items:center 带成了居中，拉回左对齐 */\n@media (max-width: 940px) {\n  .account-table .account-row { align-items: stretch; }\n}\n";
+
+function patchCleanLoginApp(js) {
+  const anchor = "  strong.textContent = view.name;\n";
+  const at = js.indexOf(anchor);
+  if (at < 0) return null;
+  return js.slice(0, at) + "  strong.textContent = view.note || view.name;\n" + js.slice(at + anchor.length);
+}
+
 // ── 反代 ─────────────────────────────────────────────────────────────────────
 function proxyRequest(clientReq, clientRes) {
   if (!state.upstreamPort) {
@@ -2689,6 +2731,49 @@ function proxyRequest(clientReq, clientRes) {
       // 哈希即内容（内容一变哈希就变），所以这里改成一年长缓存是安全的。
       if (USE_IMMUTABLE_ASSETS && /[?&]v=[0-9a-f]{6,}/i.test(String(clientReq.url || "")) && /\.(?:js|css)$/i.test(String(clientReq.url || "").split("?")[0])) {
         outHeaders["cache-control"] = "public, max-age=31536000, immutable";
+      }
+      // 干净登录的三份静态文件要在内存里补一刀再发：嵌入门（patchCleanLoginGate）、
+      // 账号行大字用备注（patchCleanLoginApp）、样式补左对齐（CLEAN_LOGIN_CSS_ADD）。
+      // 其余一律原样透传。
+      const jsPathOnly = String(clientReq.url || "").split("?")[0];
+      const isCleanGate = CLEAN_LOGIN_GATE_RE.test(jsPathOnly);
+      const isCleanApp = CLEAN_LOGIN_APP_RE.test(jsPathOnly);
+      const isCleanCss = CLEAN_LOGIN_CSS_RE.test(jsPathOnly);
+      const gateEncoding = String(outHeaders["content-encoding"] || "").toLowerCase().trim();
+      if ((isCleanGate || isCleanApp || isCleanCss) && (!gateEncoding || gateEncoding === "identity")) {
+        const gateChunks = [];
+        upRes.on("data", (c) => gateChunks.push(c));
+        upRes.on("end", () => {
+          const rawGate = Buffer.concat(gateChunks);
+          let outGate = rawGate;
+          try {
+            const srcText = rawGate.toString("utf8");
+            const patched = isCleanCss
+              ? srcText + CLEAN_LOGIN_CSS_ADD
+              : (isCleanGate ? patchCleanLoginGate(srcText) : patchCleanLoginApp(srcText));
+            if (patched) {
+              outGate = Buffer.from(patched, "utf8");
+              log(isCleanCss ? "干净登录样式：已补左对齐"
+                : isCleanGate ? "干净登录嵌入门：已放行 Hana 宿主来源"
+                : "干净登录账号行：大字已改为优先用备注");
+            } else {
+              log(isCleanGate
+                ? "干净登录嵌入门：没找到 trustedAncestor，按原样转发（插件可能改过结构）"
+                : "干净登录账号行：没找到 strong.textContent = view.name;，按原样转发（插件可能改过结构）");
+            }
+          } catch (e) {
+            log("干净登录 JS/CSS 改写失败，按原样转发：" + String((e && e.message) || e));
+          }
+          delete outHeaders["content-encoding"];
+          delete outHeaders["content-length"];
+          outHeaders["content-length"] = String(outGate.length);
+          try {
+            clientRes.writeHead(upRes.statusCode || 200, outHeaders);
+            clientRes.end(outGate);
+          } catch { /* 忽略 */ }
+        });
+        upRes.on("error", () => { try { clientRes.end(); } catch { /* 忽略 */ } });
+        return;
       }
       clientRes.writeHead(upRes.statusCode || 502, outHeaders);
       upRes.pipe(clientRes);
@@ -4007,6 +4092,43 @@ function appendMagpieLog(text) {
   } catch { /* 写日志失败不影响主流程 */ }
 }
 
+// ── 插件固定端口被旧宿主占着的自愈 ─────────────────────────────────────────
+// magpie 换插件宿主时先起新的，旧的还要十几秒才退干净。新宿主里绑固定端口的插件
+// （比如出口卫士的 35689）这时绑不上，那一整轮加载就失败并静默停着；跟着断的还有它带的
+// mihomo 和那些账号代理。换宿主的时机在 magpie 本体里，我们插不了手，只能兜底：日志里
+// 看到这种失败，等两秒把 magpie 重起一次，新宿主起来时端口已经空了，插件自己就绑上了。
+// 频率闸门：一分钟最多一次，十分钟最多三次。
+const PLUGIN_PORT_LOAD_FAILURE = /didn't load: .*(?:已被占用|PORT_IN_USE|EADDRINUSE)/;
+const pluginHealTimes = [];
+let pluginHealTimer = null;
+function notePluginLoadFailure(line) {
+  if (pluginHealTimer) return;
+  if (state.phase === "stopping") return;
+  if (!PLUGIN_PORT_LOAD_FAILURE.test(String(line || "").replace(ANSI, ""))) return;
+  const now = Date.now();
+  while (pluginHealTimes.length && now - pluginHealTimes[0] > 10 * 60 * 1000) pluginHealTimes.shift();
+  if (pluginHealTimes.length >= 3) return;
+  if (pluginHealTimes.length && now - pluginHealTimes[pluginHealTimes.length - 1] < 60 * 1000) return;
+  pluginHealTimer = setTimeout(() => {
+    pluginHealTimer = null;
+    if (state.phase === "stopping") return;
+    const pid = state.magpiePid;
+    if (!pid || !pidAlive(pid)) return;
+    pluginHealTimes.push(Date.now());
+    log("插件因端口被上一份宿主占着没加载上，重起 magpie 让它重新加载");
+    state.upstreamPort = 0;
+    state.upstreamKey = "";
+    state.magpiePid = null;                    // 先置空：它退场时就不再重复排重拉
+    try { clearGetCache("重起自愈"); } catch { /* 忽略 */ }
+    try { process.kill(pid, "SIGTERM"); } catch { /* 已退出 */ }
+    const t = setTimeout(() => { try { process.kill(pid, "SIGKILL"); } catch { /* 已退出 */ } }, 2500);
+    t.unref?.();
+    state.phase = "waiting-magpie";
+    scheduleRespawn(800);
+  }, 2500);
+  try { pluginHealTimer.unref?.(); } catch { /* 忽略 */ }
+}
+
 async function startMagpie({ exe, cwd }) {
   if (!exe || !existsSync(exe)) {
     state.phase = "error";
@@ -4025,7 +4147,16 @@ async function startMagpie({ exe, cwd }) {
   const addr = state.upstreamPortFixed ? `127.0.0.1:${state.upstreamPortFixed}` : "127.0.0.1:0";
   const args = PLATFORM ? PLATFORM.webArgs(addr) : ["web", "--addr", addr, "--no-open"];
   const childEnv = realUserEnv();
-  const env = { ...(childEnv || process.env), MAGPIE_WEB_KEY: state.webKey };
+  // 便携模式下 magpie 自己认 exe 旁的 data/，但它的插件（如干净登录）只认 MAGPIE_CONFIG_DIR，
+  // 不传就会落到 ~/.config/magpie 那份旧配置上，把账号全看成「已登出」。
+  // MAGPIE_CLEAN_LOGIN_BROWSER_DIR：干净登录的登录浏览器与指纹模型默认放 %LOCALAPPDATA%\magpie-clean-login，
+  // 一并改收到 data/ 里，清数据时删 app-data\magpie-hana 一件带走。
+  const env = {
+    ...(childEnv || process.env),
+    MAGPIE_WEB_KEY: state.webKey,
+    MAGPIE_CONFIG_DIR: join(cwd, "data"),
+    MAGPIE_CLEAN_LOGIN_BROWSER_DIR: join(cwd, "data", "magpie-clean-login", "browser"),
+  };
   log(`spawn: ${exe} ${args.join(" ")}  (cwd=${cwd})`);
   if (childEnv) log(`传给 magpie 的用户目录：${childEnv.USERPROFILE}（宿主给的是 ${process.env.USERPROFILE || ""}）`);
   else log("没认出真实的用户目录，按宿主给的环境启动（agent 探测可能不全）");
@@ -4052,7 +4183,10 @@ async function startMagpie({ exe, cwd }) {
     logPending += text;
     const lines = logPending.split(/\r?\n/);
     logPending = lines.pop();
-    for (const line of lines) appendMagpieLog(line + "\n");
+    for (const line of lines) {
+      appendMagpieLog(line + "\n");
+      notePluginLoadFailure(line);
+    }
     if (logPending.length > 40000) { appendMagpieLog(logPending + "\n"); logPending = ""; }
 
     buffer += text;
