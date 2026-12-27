@@ -812,7 +812,7 @@ export default defineApp(async (sdk) => {
           hidden: {
             type: "array",
             items: { type: "string" },
-            description: "hidden 动作用：要隐藏的功能 id 数组（library、sessions、routing、stats、gateway、settings-otel、settings-sync、settings-privacy）",
+            description: "hidden 动作用：要隐藏的顶部页签 view id 数组（如 agents、providers、routing、plugins、usage、sessions、library、gateway，以及插件页签的 data-view key，也支持 settings-otel 等设置子页 id）",
           },
           theme: {
             type: "string",
@@ -919,6 +919,44 @@ export default defineApp(async (sdk) => {
           const body = await c.req.json().catch(() => ({}));
           return c.json(await actHidden({ hidden: body.hidden }));
         } catch (e) { return c.json({ ok: false, error: msgOf(e) }, 500); }
+      });
+
+      // 顶栏页签清单（内置 + 卡片上报的插件页签 + magpie /api/plugin-pages 里的插件页）。
+      // 设置页靠它画开关，插件以后自己加界面也会自动多出来一项。
+      app.get("/magpie-hana/nav-tabs", async (c) => {
+        let tabs = [];
+        try {
+          const r = await proxyJson("/_hana/nav-tabs");
+          if (Array.isArray(r?.tabs)) tabs = r.tabs.slice();
+        } catch { /* 代理没起时退回空表 */ }
+        if (!tabs.length) {
+          tabs = [
+            { view: "agents", label: "Agents" }, { view: "sessions", label: "Sessions" },
+            { view: "library", label: "Library" }, { view: "providers", label: "Providers" },
+            { view: "routing", label: "Routing" }, { view: "usage", label: "Usage" },
+            { view: "gateway", label: "Gateway" }, { view: "plugins", label: "Plugins" },
+          ];
+        }
+        try {
+          const pages = await proxyJson("/api/plugin-pages");
+          if (Array.isArray(pages)) {
+            const known = new Map(tabs.map((t, i) => [t.view, i]));
+            for (const p of pages) {
+              const view = String(p && p.key || "");
+              if (!/^[\w-]{1,80}$/.test(view)) continue;
+              const title = (p.titles && (p.titles.zh || p.titles.en)) || p.title || view;
+              if (known.has(view)) {
+                // DOM 里的标题偶尔还没填上（空串或折叠态），用官方标题补上
+                const idx = known.get(view);
+                if (!tabs[idx].label || tabs[idx].label === view) tabs[idx] = { ...tabs[idx], label: title, plugin: true };
+                continue;
+              }
+              tabs.push({ view, label: title, plugin: true });
+              known.set(view, tabs.length - 1);
+            }
+          }
+        } catch { /* 忽略 */ }
+        return c.json({ ok: true, tabs, hidden: state.hidden });
       });
 
       app.post("/magpie-hana/theme", async (c) => {

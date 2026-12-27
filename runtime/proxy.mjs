@@ -133,6 +133,7 @@ const state = {
   upstreamPortFixed: 0,  // 钉给 magpie 的 web 端口：自更新重起时会延用同一个
   webKey: "",            // 固定的网页 key：重起后也认得出同一只
   hidden: new Set(DEFAULT_HIDDEN),
+  navTabs: [],         // 卡片顶栏里实际存在的页签（含插件页），由页面脚本上报并落盘
   themeAttr: "",
   themeChoice: "auto",   // 主题设置：auto | 具体主题名（青夜/暖纸/…）
   themeCss: "",
@@ -280,6 +281,51 @@ function saveView(v) {
     writeFileSync(join(process.cwd(), VIEW_FILE),
       JSON.stringify({ view: ok, updatedAt: new Date().toISOString() }, null, 2), "utf8");
   } catch (e) { log("保存 view.json 失败：" + (e && e.message ? e.message : String(e))); }
+}
+
+// ── 顶栏页签清单（自适应插件新增的页面）──────────────────────────────────
+// 卡片里的脚本观察 #nav 下的 button[data-view] 并上报到这里（含插件后加的页签），
+// 落盘 nav-tabs.json 是为了设置页先于卡片打开时也有上次的清单。设置页另会合并
+// /api/plugin-pages，所以新装的插件页就算还没上报过也会出现在开关列表里。
+const NAV_TABS_FILE = "nav-tabs.json";
+const BUILTIN_NAV_TABS = [
+  { view: "agents", label: "Agents" },
+  { view: "sessions", label: "Sessions" },
+  { view: "library", label: "Library" },
+  { view: "artifacts", label: "Artifacts" },
+  { view: "providers", label: "Providers" },
+  { view: "routing", label: "Routing" },
+  { view: "groups", label: "Routing groups" },
+  { view: "gateway", label: "Gateway" },
+  { view: "usage", label: "Usage" },
+  { view: "masking", label: "Masking" },
+  { view: "plugins", label: "Plugins" },
+];
+
+function sanitizeNavTabs(raw) {
+  const list = [], seen = new Set();
+  for (const t of Array.isArray(raw) ? raw.slice(0, 100) : []) {
+    const view = String(t && t.view || "");
+    const label = String(t && t.label || "").replace(/[\r\n]+/g, " ").trim().slice(0, 80) || view;
+    if (!/^[\w-]{1,80}$/.test(view) || seen.has(view)) continue;
+    seen.add(view);
+    list.push({ view, label, plugin: !!(t && t.plugin) });
+  }
+  return list;
+}
+
+function readNavTabs() {
+  try {
+    const f = join(process.cwd(), NAV_TABS_FILE);
+    if (!existsSync(f)) return [];
+    return sanitizeNavTabs(JSON.parse(readFileSync(f, "utf8"))?.tabs);
+  } catch { return []; }
+}
+
+function saveNavTabs(list) {
+  try {
+    writeFileSync(join(process.cwd(), NAV_TABS_FILE), JSON.stringify(list, null, 2), "utf8");
+  } catch (e) { log("保存 nav-tabs.json 失败：" + (e && e.message ? e.message : String(e))); }
 }
 
 // ── 主题：把「Hana 的配色」注入 magpie，但不夺走它自己的开关 ───────────
@@ -1575,27 +1621,143 @@ function focusBlock() {
   return `<style id="hana-focus">\n${FOCUS_CSS}</style>\n`;
 }
 
+// state.hidden 里顶栏页签的 view id（兼容旧键 stats -> usage；settings-* 是设置子页不算）。
+function hiddenViewIds(hiddenSet) {
+  const out = new Set();
+  for (const f of hiddenSet || []) {
+    if (typeof f !== "string" || f.startsWith("settings-")) continue;
+    const v = f === "stats" ? "usage" : f;
+    if (/^[\w-]{1,80}$/.test(v)) out.add(v);
+  }
+  return out;
+}
+
 function hiddenBlock() {
-  // 选择器必须对真实的 DOM。magpie 的顶部导航是：
-  //   <nav class="seg" id="nav"><button data-view="library">…</button></nav>
-  // （早先写的 #ptabs [data-ptab=…] 打的是另一个 hidden 的窄屏导航，所以没效果）
-  const byFeature = {
-    library: ['#nav button[data-view="library"]'],
-    sessions: ['#nav button[data-view="sessions"]'],
-    routing: ['#nav button[data-view="routing"]', '#view-routing'],
-    usage: ['#nav button[data-view="usage"]', '#view-usage'],
-    gateway: ['#nav button[data-view="gateway"]', '#view-gateway'],
-    providers: ['#nav button[data-view="providers"]', '#view-providers'],
-    plugins: ['#nav button[data-view="plugins"]', '#view-plugins'],
+  // 顶栏页签的隐藏由 HANA_NAVHIDE_CLIENT 同步进 magpie 自己的 magpie.navHidden + navHides()
+  // （插件页签、顶栏滑块、「更多」折叠都走原生那套）。这里只先写一份首屏 CSS 防闪烁，
+  // id 固定为 hana-topnav-hide，客户端同步时会按最新名单改写它，取消隐藏立即恢复。
+  // 注意不再藏 #view-* 容器：只收起入口，不把正在那页的人踢成空白页。
+  const viewIds = [...hiddenViewIds(state.hidden)];
+  const topCss = viewIds.length
+    ? viewIds.map((v) => `#nav > button[data-view="${v}"]`).join(",") + " { display: none !important; }"
+    : "";
+  const subPages = {
     "settings-otel": ['#setTab-otel', '#setPage-otel'],
     "settings-sync": ['#setTab-sync', '#setPage-sync'],
     "settings-privacy": ['#setTab-privacy', '#setPage-privacy'],
   };
-  const rules = [];
-  for (const f of state.hidden) if (byFeature[f]) rules.push(...byFeature[f]);
-  if (!rules.length) return "";
-  return `<style id="hana-hide">\n${rules.join(",\n")} { display: none !important; }\n</style>\n`;
+  const subRules = [];
+  for (const f of state.hidden) if (subPages[f]) subRules.push(...subPages[f]);
+  const subStyle = subRules.length ? `<style id="hana-hide">\n${subRules.join(",\n")} { display: none !important; }\n</style>\n` : "";
+  return `<style id="hana-topnav-hide">${topCss}</style>\n` + subStyle;
 }
+
+// 把设置页的顶栏隐藏名单同步进 magpie 原生 navHides，并把真实 #nav 页签（含插件页）报回代理。
+const HANA_NAVHIDE_CLIENT = `<script id="hana-navhide-client">
+(function(){
+  try { if (new URLSearchParams(location.search || "").get("mode") === "panel") return; } catch (e) {}
+  var BASE = (function(){
+    var p = location.pathname || "/";
+    if (p === "/") return "";
+    return (p.charAt(p.length - 1) === "/") ? p.slice(0, -1) : p;
+  })();
+  var HIDE_URL = BASE + "/_hana/hide";
+  var TABS_URL = BASE + "/_hana/nav-tabs";
+  var lastKey = null, lastTabSig = "";
+
+  function viewIdsOf(hidden){
+    var out = [], seen = {};
+    for (var i = 0; i < hidden.length; i++) {
+      var f = String(hidden[i] || "");
+      if (!f || f.indexOf("settings-") === 0) continue;
+      var v = f === "stats" ? "usage" : f;
+      if (!/^[\\w-]{1,80}$/.test(v) || seen[v]) continue;
+      seen[v] = 1; out.push(v);
+    }
+    return out;
+  }
+  function readArr(k){
+    try { var a = JSON.parse(localStorage.getItem(k) || "[]"); return Array.isArray(a) ? a.map(String) : []; } catch (e) { return []; }
+  }
+  function writeArr(k, a){
+    try { if (a.length) localStorage.setItem(k, JSON.stringify(a)); else localStorage.removeItem(k); } catch (e) {}
+  }
+  function apply(views, force){
+    var key = views.slice().sort().join("|");
+    if (!force && key === lastKey) return;
+    lastKey = key;
+    // 只接管 Hana 管的这几项；用户在 magpie 自带「Sidebar pages」里藏的其他项不动。
+    var prev = readArr("hana.navApplied"), cur = readArr("magpie.navHidden"), others = [];
+    for (var i = 0; i < cur.length; i++) {
+      if (prev.indexOf(cur[i]) === -1 && views.indexOf(cur[i]) === -1 && others.indexOf(cur[i]) === -1) others.push(cur[i]);
+    }
+    writeArr("magpie.navHidden", others.concat(views));
+    writeArr("hana.navApplied", views);
+    var css = views.length ? views.map(function(v){ return '#nav > button[data-view="' + v + '"]' ; }).join(",") + "{display:none !important;}" : "";
+    var st = document.getElementById("hana-topnav-hide");
+    if (st) st.textContent = css;
+    if (typeof window.navHides === "function") {
+      try { window.navHides(); } catch (e) {}
+    } else {
+      var bs = document.querySelectorAll("#nav > button[data-view]");
+      for (var j = 0; j < bs.length; j++) {
+        var v = bs[j].getAttribute("data-view");
+        if (views.indexOf(v) !== -1 || prev.indexOf(v) !== -1) bs[j].hidden = views.indexOf(v) !== -1;
+      }
+    }
+  }
+  function pull(){
+    if (document.visibilityState === "hidden") return;
+    try {
+      fetch(HIDE_URL, { credentials: "same-origin" })
+        .then(function(r){ return r.json(); })
+        .then(function(d){ if (d && Array.isArray(d.hidden)) apply(viewIdsOf(d.hidden), false); })
+        .catch(function(){});
+    } catch (e) {}
+  }
+  function reportTabs(){
+    var nav = document.getElementById("nav");
+    if (!nav) return;
+    var bs = nav.querySelectorAll(":scope > button[data-view]"), list = [];
+    for (var i = 0; i < bs.length; i++) {
+      var b = bs[i];
+      if (b.hasAttribute("data-replaced")) continue;
+      var v = b.getAttribute("data-view") || "";
+      if (!v) continue;
+      var s = b.querySelector(":scope > span");
+      var label = ((s && s.textContent) || b.textContent || "").trim();
+      list.push({ view: v, label: label, plugin: b.hasAttribute("data-plugin-page") });
+    }
+    var sig = JSON.stringify(list);
+    if (sig === lastTabSig) return;
+    lastTabSig = sig;
+    try {
+      fetch(TABS_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tabs: list }), keepalive: true }).catch(function(){});
+    } catch (e) {}
+  }
+  var repTimer = null;
+  function scheduleReport(){
+    if (repTimer) return;
+    repTimer = setTimeout(function(){ repTimer = null; reportTabs(); }, 400);
+  }
+  function watchNav(){
+    var nav = document.getElementById("nav");
+    if (!nav || !window.MutationObserver || nav.getAttribute("data-hana-navwatch")) return;
+    try {
+      new MutationObserver(scheduleReport).observe(nav, { childList: true, subtree: true, characterData: true });
+      nav.setAttribute("data-hana-navwatch", "1");
+    } catch (e) {}
+  }
+  var initial = Array.isArray(window.__hanaHiddenViews) ? window.__hanaHiddenViews : [];
+  apply(initial, true);
+  document.addEventListener("DOMContentLoaded", function(){
+    apply(initial, true); watchNav(); reportTabs();
+  });
+  setTimeout(function(){ pull(); watchNav(); reportTabs(); }, 1500);
+  setInterval(pull, 2500);
+  setInterval(scheduleReport, 4000);
+})();
+</script>\n`;
 
 // 宿主把本服务挂在 /api/apps/<id>/routes/_runtime/<rid>/ 下。magpie 的前端
 // 用绝对路径调 API（fetch("/api/" + path)），不加修正就会绕过前缀打到宿主根。
@@ -2304,6 +2466,7 @@ function inject(html, vars) {
     `window.__hanaThemeList=${JSON.stringify(THEME_OPTIONS)};` +
     // 首屏变量表对应的主题名（auto 时服务端已解析成具体主题名）
     `window.__hanaSeedName=${JSON.stringify(state.themeApplied || "")};` +
+    `window.__hanaHiddenViews=${JSON.stringify([...hiddenViewIds(state.hidden)])};` +
     `window.__hanaVars=${JSON.stringify(vars || null)};</script>\n`;
   // ① 垫片必须在 magpie 自己的脚本之前
   if (/<head>/i.test(out)) out = out.replace(/<head>/i, "<head>" + BASE_SHIM + seed);
@@ -2313,7 +2476,7 @@ function inject(html, vars) {
   }
 
   // ② 主题与隐藏规则放到 head 末尾（app.css 之后）
-  const tail = themeBlock() + adaptBlock() + hiddenBlock() + selectBlock() + focusBlock() + importBlock() + THEME_CLIENT + SELECT_CLIENT + IMPORT_CLIENT + VIEW_CLIENT + NAV_THUMB_CLIENT + NAV_FIT_CLIENT;
+  const tail = themeBlock() + adaptBlock() + hiddenBlock() + selectBlock() + focusBlock() + importBlock() + THEME_CLIENT + SELECT_CLIENT + IMPORT_CLIENT + VIEW_CLIENT + HANA_NAVHIDE_CLIENT + NAV_THUMB_CLIENT + NAV_FIT_CLIENT;
   if (/<\/head>/i.test(out)) out = out.replace(/<\/head>/i, tail + "</head>");
   else out += tail;
   state.rewrites += 1;
@@ -3659,10 +3822,29 @@ async function handleInternal(req, res) {
     return true;
   }
 
-  if (path === "/_hana/hide" && req.method === "POST") {
-    const b = await readJson(req);
-    if (Array.isArray(b.hidden)) state.hidden = new Set(b.hidden.map(String));
+  if (path === "/_hana/hide") {
+    if (req.method === "POST") {
+      const b = await readJson(req);
+      if (Array.isArray(b.hidden)) state.hidden = new Set(b.hidden.map(String));
+    }
     sendJson(res, { ok: true, hidden: [...state.hidden] });
+    return true;
+  }
+
+  if (path === "/_hana/nav-tabs") {
+    if (req.method === "POST") {
+      const b = await readJson(req);
+      if (b && Array.isArray(b.tabs)) {
+        const list = sanitizeNavTabs(b.tabs);
+        if (JSON.stringify(list) !== JSON.stringify(state.navTabs)) {
+          state.navTabs = list;
+          saveNavTabs(list);
+        }
+      }
+      sendJson(res, { ok: true });
+      return true;
+    }
+    sendJson(res, { ok: true, tabs: state.navTabs.length ? state.navTabs : BUILTIN_NAV_TABS });
     return true;
   }
 
@@ -4276,6 +4458,7 @@ function main() {
   // 没带就自己读一遍。记在内存里，GET /_hana/view 与 /_hana/status 都拿它答。
   state.view = validView(opts.view) || readView();
   if (opts.view && validView(opts.view)) saveView(state.view);
+  state.navTabs = readNavTabs();
   log(`上次停在的页：${state.view || "（还没记过）"}`);
   state.serverTheme = readHanaTheme();
   log(`Hana 主题（服务端读）：${state.serverTheme || "（未读到）"}`);

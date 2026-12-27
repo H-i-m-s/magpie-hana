@@ -165,6 +165,13 @@
     .feat__name { font-size: 13px; color: var(--s-text); }
     .feat__right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
     .feat__state { font-size: 12px; color: var(--s-muted); min-width: 3em; text-align: right; }
+    .feat-sec { padding: 10px 0 2px; font-size: 12px; font-weight: 600; color: var(--s-sub); }
+    .feat-sec:first-child { padding-top: 4px; }
+    .feat__id { margin-left: 8px; font-size: 11.5px; color: var(--s-muted); font-family: var(--font-mono, ui-monospace, monospace); }
+    .feat-badge {
+      margin-left: 8px; padding: 0 6px; font-size: 11px; border-radius: 999px;
+      border: 1px solid var(--s-line); color: var(--s-sub); vertical-align: 1px;
+    }
 
     /* ── 自绘下拉（骨架抄自 git-save-load 的 HanaSelect）────────────────────
        原生 <select> 仍是状态源，只负责存值；下面这套负责视觉与交互。
@@ -307,8 +314,8 @@
   <div class="card">
     <div class="row">
       <div class="who">
-        <div class="name">工作区里的功能</div>
-        <div class="desc">开关表示这个功能是否出现在工作区里：开着 = 显示中，关掉 = 隐藏入口（只隐藏入口，不解除底层能力）。改动立即生效，重新打开工作区即可看到。</div>
+        <div class="name">顶部选项开关</div>
+        <div class="desc">控制 magpie 卡片顶部标签栏里显示哪些页签（含插件自己添加的页面，列表随顶栏自动更新）。开着 = 显示，关掉 = 收起顶部入口；底层功能不受影响，正在那一页也不会被强制切走。已打开的卡片几秒内自动跟上。</div>
       </div>
       <div class="card-right">
         <button class="card-restore" id="featuresRestore" type="button" title="恢复成上一次保存成功的值">恢复上次的值</button>
@@ -515,12 +522,17 @@
     }
     // ══ 提交口结束 ══
 
-    const FEATURES = [
-      { id: 'library', label: 'Library（往各 agent 写指令/MCP/skill）' },
-      { id: 'sessions', label: 'Sessions（magpie 自己的会话日志）' },
-      { id: 'routing', label: 'Routing（路由组）' },
-      { id: 'stats', label: 'Usage 页签' },
-      { id: 'gateway', label: 'Gateway 页' },
+    // 顶栏页签从服务端动态取（卡片上报的真实 #nav 清单 + 插件页列表），写死会漏插件页。
+    // 这里是首帧兜底，拿到 /nav-tabs 后立刻换成真清单。
+    let navTabs = [
+      { view: 'agents', label: 'Agents' }, { view: 'sessions', label: 'Sessions' },
+      { view: 'library', label: 'Library' }, { view: 'providers', label: 'Providers' },
+      { view: 'routing', label: 'Routing' }, { view: 'groups', label: 'Routing groups' },
+      { view: 'gateway', label: 'Gateway' }, { view: 'usage', label: 'Usage' },
+      { view: 'plugins', label: 'Plugins' },
+    ];
+    let navTabsSig = '';
+    const SUBPAGE_FEATURES = [
       { id: 'settings-otel', label: '设置 · Observability' },
       { id: 'settings-sync', label: '设置 · Sync and backup' },
       { id: 'settings-privacy', label: '设置 · Privacy' },
@@ -709,51 +721,75 @@
     // ══ 隐藏功能 ══
     let hidden = [];
 
+    function buildSwitchRow(id, label, meta, badgeText) {
+      const row = document.createElement('div');
+      row.className = 'feat';
+      row.dataset.featureId = id;   // 「恢复上次的值」靠它从 DOM 里把值收回来
+
+      const nm = document.createElement('div');
+      nm.className = 'feat__name';
+      nm.textContent = label || id;
+      if (badgeText) {
+        const tag = document.createElement('span');
+        tag.className = 'feat-badge';
+        tag.textContent = badgeText;
+        nm.appendChild(tag);
+      }
+      if (meta) {
+        const m = document.createElement('span');
+        m.className = 'feat__id';
+        m.textContent = meta;
+        nm.appendChild(m);
+      }
+
+      const right = document.createElement('div');
+      right.className = 'feat__right';
+      const state = document.createElement('span');
+      state.className = 'feat__state';
+      const isHidden = hidden.includes(id);
+      state.textContent = isHidden ? '已隐藏' : '显示中';
+
+      const sw = document.createElement('button');
+      sw.className = 'hana-toggle';
+      sw.type = 'button';
+      sw.setAttribute('role', 'switch');
+      sw.setAttribute('aria-label', label || id);
+      // hana-toggle 的 data-checked = 开（显示中），跟着 !isHidden 走。
+      if (!isHidden) sw.setAttribute('data-checked', '');
+      sw.setAttribute('aria-checked', isHidden ? 'false' : 'true');
+      sw.addEventListener('click', () => {
+        // 只翻 DOM 上这一份，提交交给同一套口子。
+        // 写失败时不再偷偷拨回去：眼里的改动留着，卡片头亮出「恢复上次的值」给她收。
+        const wasOn = sw.hasAttribute('data-checked');
+        if (wasOn) sw.removeAttribute('data-checked'); else sw.setAttribute('data-checked', '');
+        sw.setAttribute('aria-checked', wasOn ? 'false' : 'true');
+        state.textContent = wasOn ? '已隐藏' : '显示中';
+        void commitCard('features');
+      });
+
+      right.appendChild(state);
+      right.appendChild(sw);
+      row.appendChild(nm);
+      row.appendChild(right);
+      return row;
+    }
+
     function renderHidden() {
       const box = document.getElementById('hiddenList');
       box.innerHTML = '';
-      for (const f of FEATURES) {
-        const row = document.createElement('div');
-        row.className = 'feat';
-        row.dataset.featureId = f.id;   // 「恢复上次的值」靠它从 DOM 里把值收回来
-
-        const nm = document.createElement('div');
-        nm.className = 'feat__name';
-        nm.textContent = f.label;
-
-        const right = document.createElement('div');
-        right.className = 'feat__right';
-        const state = document.createElement('span');
-        state.className = 'feat__state';
-        const isHidden = hidden.includes(f.id);
-        state.textContent = isHidden ? '已隐藏' : '显示中';
-
-        const sw = document.createElement('button');
-        sw.className = 'hana-toggle';
-        sw.type = 'button';
-        sw.setAttribute('role', 'switch');
-        sw.setAttribute('aria-label', f.label);
-        // 开关表达的是「这个功能开着吗」，不是「它被隐藏了吗」。
-        // hana-toggle 是 Hana 的统一开关：data-checked = 开（点亮 + 滑块右移），
-        // 没有这个属性 = 关（灰、滑块在左）。所以它必须跟着 !hidden 走 ——
-        // 之前反着喂，才会出现「已隐藏」看着像开着。
-        if (!isHidden) sw.setAttribute('data-checked', '');
-        sw.setAttribute('aria-checked', isHidden ? 'false' : 'true');
-        sw.addEventListener('click', () => {
-          // 只翻 DOM 上这一份，提交交给同一套口子。
-          // 写失败时不再偷偷拨回去：眼里的改动留着，卡片头亮出「恢复上次的值」给她收。
-          const wasOn = sw.hasAttribute('data-checked');
-          if (wasOn) sw.removeAttribute('data-checked'); else sw.setAttribute('data-checked', '');
-          sw.setAttribute('aria-checked', wasOn ? 'false' : 'true');
-          state.textContent = wasOn ? '已隐藏' : '显示中';
-          void commitCard('features');
-        });
-
-        right.appendChild(state);
-        right.appendChild(sw);
-        row.appendChild(nm);
-        row.appendChild(right);
-        box.appendChild(row);
+      const secTop = document.createElement('div');
+      secTop.className = 'feat-sec';
+      secTop.textContent = '顶部页签（含插件添加的页面）';
+      box.appendChild(secTop);
+      for (const t of navTabs) {
+        box.appendChild(buildSwitchRow(t.view, t.label, t.view, t.plugin ? '插件' : ''));
+      }
+      const secSub = document.createElement('div');
+      secSub.className = 'feat-sec';
+      secSub.textContent = '设置子页';
+      box.appendChild(secSub);
+      for (const f of SUBPAGE_FEATURES) {
+        box.appendChild(buildSwitchRow(f.id, f.label, '', ''));
       }
     }
 
@@ -973,6 +1009,19 @@
           markClean(featuresCard);
           featuresReady = true;
         }
+        // 顶栏页签清单（含插件页）也每轮拉一次：新装了带页面的插件、或插件后加的页，这里自动多一行。
+        // 只在用户没留未保存改动时重画，免得把刚拨下去还没写完的值冲掉。
+        try {
+          const nt = await api(`${ROUTE}/nav-tabs`);
+          if (nt && Array.isArray(nt.tabs) && nt.tabs.length) {
+            const sig = JSON.stringify(nt.tabs);
+            if (sig !== navTabsSig) {
+              navTabs = nt.tabs;
+              navTabsSig = sig;
+              if (!featuresReady || cardValue(featuresCard) === featuresCard.baseline) renderHidden();
+            }
+          }
+        } catch { /* 清单拉不到就用现有行 */ }
         const map = { ready: '运行中', starting: '启动中', provisioning: '获取本体', idle: '已停止', error: '出错', disabled: '已停用' };
         document.getElementById('phaseDesc').textContent = map[st.phase] || st.phase;
         syncExeCard(st);
